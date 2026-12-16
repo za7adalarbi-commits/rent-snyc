@@ -1,10 +1,12 @@
+'use client';
+
 import { useState } from 'react';
 import { Check, Edit3, XCircle, Plus, Trash2, BookOpen } from 'lucide-react';
-import type { PersistedSyncState } from '../core/types';
-import { suggestCarMatches } from '../core/matching';
+import type { CloudWorkspaceSnapshot } from '@/lib/serverStore';
+import { suggestCarMatches } from '@/core/matching';
 
 interface CarMatchingViewProps {
-  state: PersistedSyncState;
+  state: CloudWorkspaceSnapshot;
   onConfirmCar: (
     maqamCarId: string,
     rgCarId: string,

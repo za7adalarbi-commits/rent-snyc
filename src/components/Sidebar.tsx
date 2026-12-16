@@ -1,48 +1,55 @@
+'use client';
+
 import {
   LayoutDashboard,
-  KeyRound,
+  Monitor,
   Building2,
   CarFront,
   Eye,
   FileSpreadsheet,
+  UserCog,
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { OperationMode } from '../core/types';
+import type { AccountUser } from '@/lib/serverStore';
 
 export type NavTab =
   | 'dashboard'
-  | 'tokens'
+  | 'devices'
   | 'branches'
   | 'cars'
   | 'dryrun'
   | 'reports'
+  | 'account'
   | 'tests';
 
 interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
-  mode: OperationMode;
-  onChangeMode: (mode: OperationMode) => void;
+  user: AccountUser;
+  storageMode: 'supabase' | 'local';
+  activeDevicesCount: number;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'لوحة التحكم', icon: LayoutDashboard },
-  { id: 'tokens', label: 'إعداد التوكنات وAPI', icon: KeyRound },
+  { id: 'devices', label: 'الأجهزة المتصلة (Chrome)', icon: Monitor },
   { id: 'branches', label: 'مطابقة الفروع', icon: Building2 },
   { id: 'cars', label: 'إدارة أسماء ومطابقة السيارات', icon: CarFront },
   { id: 'dryrun', label: 'وضع المعاينة (Dry Run)', icon: Eye },
   { id: 'reports', label: 'التقارير والسجل', icon: FileSpreadsheet },
-  { id: 'tests', label: 'الاختبارات وتثبيت الإضافة', icon: ShieldCheck },
+  { id: 'account', label: 'إعدادات الحساب وAPI', icon: UserCog },
+  { id: 'tests', label: 'النشر والاختبارات وZIP', icon: ShieldCheck },
 ];
 
 export function Sidebar({
   activeTab,
   onSelectTab,
-  mode,
-  onChangeMode,
+  user,
+  storageMode,
+  activeDevicesCount,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -67,32 +74,19 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Mode Switcher: Safe Sandbox vs Live HTTPS */}
-      <div className="border-b border-slate-800 px-4 py-4">
-        <div className="mb-2 text-xs text-slate-400">بيئة التشغيل الحالية</div>
-        <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-950 p-1" role="group" aria-label="اختيار بيئة التشغيل">
-          <button
-            type="button"
-            onClick={() => onChangeMode('sandbox')}
-            className={`rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-              mode === 'sandbox'
-                ? 'bg-teal-700 text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            تجربة محلية آمنة
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeMode('live')}
-            className={`rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-              mode === 'live'
-                ? 'bg-teal-700 text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            اتصال حقيقي HTTPS
-          </button>
+      {/* Account & Cloud Status Strip (Zero Pills, Clean Structural Metadata) */}
+      <div className="border-b border-slate-800 px-5 py-3.5 text-xs">
+        <div className="font-semibold text-white truncate">{user.displayName}</div>
+        <div className="mt-0.5 font-mono text-slate-400 truncate" dir="ltr">
+          {user.email}
+        </div>
+        <div className="mt-2 flex items-center justify-between text-slate-400">
+          <span>
+            {storageMode === 'supabase' ? 'Supabase RLS' : 'وضع المعاينة'}
+          </span>
+          <span className="font-mono tabular-nums text-teal-400">
+            {activeDevicesCount} جهاز متصل
+          </span>
         </div>
       </div>
 
@@ -123,20 +117,23 @@ export function Sidebar({
       </nav>
 
       <div className="border-t border-slate-800 px-5 py-4 text-xs text-slate-400">
-        <div>إضافة Google Chrome (Manifest V3)</div>
-        <div className="mt-1 text-slate-500">تخزين محلي فقط · بدون خوادم خارجية</div>
+        <div>لوحة تحكم Vercel + إضافة Chrome MV3</div>
+        <div className="mt-1 text-slate-500">التوكنات محلية داخل Chrome فقط</div>
       </div>
     </div>
   );
 
   return (
     <>
-      {/* Desktop Sidebar */}
       <aside className="hidden w-[272px] shrink-0 lg:block">{navContent}</aside>
 
-      {/* Mobile Drawer */}
       {mobileOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden" role="dialog" aria-modal="true" aria-label="القائمة الرئيسية">
+        <div
+          className="fixed inset-0 z-50 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="القائمة الرئيسية"
+        >
           <div className="w-[280px] max-w-[85vw] shrink-0 shadow-xl">{navContent}</div>
           <button
             type="button"

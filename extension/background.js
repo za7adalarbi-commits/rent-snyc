@@ -2,6 +2,7 @@
 // Uses chrome.alarms API for 15-minute periodic sync even when popup/dashboard is closed.
 
 import { loadState, saveState, runFullSyncCycle, appendLog } from './lib/sync.js';
+import { sendHeartbeatAndPullMappings } from './lib/cloudBridge.js';
 
 const ALARM_NAME = 'maqam_rg_auto_sync';
 const INTERVAL_MINUTES = 15;
@@ -54,6 +55,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       state.nextSyncAt = alarm ? new Date(alarm.scheduledTime).toISOString() : new Date(Date.now() + INTERVAL_MINUTES * 60000).toISOString();
       state = appendLog(state, 'success', 'تم تشغيل المزامنة التلقائية كل 15 دقيقة.');
       await saveState(state);
+      await sendHeartbeatAndPullMappings(state);
       sendResponse({ ok: true, state });
       return;
     }
@@ -65,6 +67,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       state.nextSyncAt = null;
       state = appendLog(state, 'info', 'تم إيقاف المزامنة التلقائية.');
       await saveState(state);
+      await sendHeartbeatAndPullMappings(state);
       sendResponse({ ok: true, state });
       return;
     }

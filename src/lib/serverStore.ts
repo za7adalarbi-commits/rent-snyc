@@ -1,0 +1,1027 @@
+import crypto from 'node:crypto';
+import type {
+  BranchMapping,
+  BranchRecord,
+  CarMapping,
+  CarRecord,
+  ConnectionState,
+  InventoryRecord,
+  OperationLogEntry,
+  SyncReportRow,
+  SyncRunSummary,
+  SynonymEntry,
+} from '../core/types';
+import {
+  INITIAL_BRANCH_MAPPINGS,
+  INITIAL_CAR_MAPPINGS,
+  SANDBOX_MAQAM_BRANCHES,
+  SANDBOX_MAQAM_CARS,
+  SANDBOX_MAQAM_INVENTORY,
+  SANDBOX_RG_BRANCHES,
+  SANDBOX_RG_CARS,
+  SANDBOX_RG_INVENTORY,
+} from '../core/seedData';
+import { DEFAULT_SYNONYMS } from '../core/matching';
+import { sanitizeMessage } from '../core/syncEngine';
+import {
+  createSupabaseServiceClient,
+  createSupabaseUserClient,
+  getSupabaseConfig,
+} from './supabase';
+
+export interface AccountUser {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt: string;
+}
+
+export interface ConnectedDevice {
+  id: string;
+  deviceName: string;
+  browserInfo: string;
+  pairingKeyPrefix: string;
+  autoSyncEnabled: boolean;
+  maqamStatus: ConnectionState;
+  rgStatus: ConnectionState;
+  lastHeartbeatAt: string | null;
+  lastSyncAt: string | null;
+  nextSyncAt: string | null;
+  revoked: boolean;
+  createdAt: string;
+}
+
+export interface CloudUserSettings {
+  displayName: string;
+  autoSyncIntervalMinutes: number;
+  maqamBaseUrl: string;
+  maqamEndpointPath: string;
+  rgBaseUrl: string;
+  rgReadPath: string;
+  rgUpdatePath: string;
+  rgUpdateMethod: 'PUT' | 'PATCH' | 'POST';
+  rgDocsConfirmed: boolean;
+  singleCarTestPassed: boolean;
+  singleCarTestDetail: string | null;
+}
+
+export interface CloudWorkspaceSnapshot {
+  user: AccountUser;
+  storageMode: 'supabase' | 'local';
+  settings: CloudUserSettings;
+  devices: ConnectedDevice[];
+  maqamBranches: BranchRecord[];
+  rgBranches: BranchRecord[];
+  maqamCars: CarRecord[];
+  rgCars: CarRecord[];
+  maqamInventory: InventoryRecord[];
+  rgInventory: InventoryRecord[];
+  branchMappings: BranchMapping[];
+  carMappings: CarMapping[];
+  synonyms: SynonymEntry[];
+  syncHistory: SyncRunSummary[];
+  logs: OperationLogEntry[];
+}
+
+// Strict Security Guard: NEVER accept Maqam or Rental Gate API tokens on Vercel/Supabase!
+const FORBIDDEN_TOKEN_KEYS = new Set([
+  'maqamtoken',
+  'rgtoken',
+  'rentalgatetoken',
+  'apitoken',
+  'maqam_token',
+  'rg_token',
+  'api_token',
+  'token',
+]);
+
+export function assertNoExternalApiTokens(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return;
+  const stack: unknown[] = [payload];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object') continue;
+    if (Array.isArray(cur)) {
+      for (const item of cur) stack.push(item);
+      continue;
+    }
+    for (const [k, v] of Object.entries(cur as Record<string, unknown>)) {
+      if (FORBIDDEN_TOKEN_KEYS.has(k.toLowerCase()) && typeof v === 'string' && v.trim().length > 0) {
+        throw new Error(
+          'مرفوض أمنياً: يُمنع إرسال توكنات المقام أو Rental Gate إلى خادم Vercel أو قاعدة البيانات. يجب حفظ التوكنات محلياً داخل إضافة Chrome فقط.'
+        );
+      }
+      if (v && typeof v === 'object') stack.push(v);
+    }
+  }
+}
+
+// ============================================================================
+// Server-side Session Signing & Scrypt Password Hashing (for Local/Preview Mode)
+// ============================================================================
+const globalForStore = globalThis as unknown as {
+  __maqamSessionSecret?: string;
+  __maqamLocalDb?: LocalMemoryDb;
+};
+
+function getSessionSecret(): string {
+  const envSecret = (process.env.APP_SESSION_SECRET || '').trim();
+  if (envSecret.length >= 16) return envSecret;
+  if (!globalForStore.__maqamSessionSecret) {
+    globalForStore.__maqamSessionSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return globalForStore.__maqamSessionSecret;
+}
+
+export function hashDeviceKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(rawKey.trim()).digest('hex');
+}
+
+export function generateDevicePairingKey(): { rawKey: string; hash: string; prefix: string } {
+  const randomPart = crypto.randomBytes(24).toString('base64url');
+  const rawKey = `mqrg_dev_${randomPart}`;
+  return {
+    rawKey,
+    hash: hashDeviceKey(rawKey),
+    prefix: `${rawKey.slice(0, 14)}••••`,
+  };
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  const [salt, keyHex] = stored.split(':');
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const storedBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, storedBuf);
+}
+
+function signSessionToken(userId: string, email: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({ sub: userId, email, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token: string): { sub: string; email: string } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payload)
+    .digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      sub?: string;
+      email?: string;
+      exp?: number;
+    };
+    if (!parsed.sub || !parsed.email || !parsed.exp || parsed.exp < Date.now()) return null;
+    return { sub: parsed.sub, email: parsed.email };
+  } catch {
+    return null;
+  }
+}
+
+// ============================================================================
+// Local In-Memory Store (Used cleanly before Supabase Env Vars are configured)
+// ============================================================================
+interface LocalUserRecord extends AccountUser {
+  passwordHash: string;
+}
+
+interface LocalDeviceRecord extends ConnectedDevice {
+  userId: string;
+  pairingKeyHash: string;
+}
+
+interface LocalUserWorkspace {
+  settings: CloudUserSettings;
+  maqamBranches: BranchRecord[];
+  rgBranches: BranchRecord[];
+  maqamCars: CarRecord[];
+  rgCars: CarRecord[];
+  maqamInventory: InventoryRecord[];
+  rgInventory: InventoryRecord[];
+  branchMappings: BranchMapping[];
+  carMappings: CarMapping[];
+  synonyms: SynonymEntry[];
+  syncHistory: SyncRunSummary[];
+  logs: OperationLogEntry[];
+}
+
+interface LocalMemoryDb {
+  users: Map<string, LocalUserRecord>;
+  usersByEmail: Map<string, string>;
+  workspaces: Map<string, LocalUserWorkspace>;
+  devices: Map<string, LocalDeviceRecord>;
+  deviceByHash: Map<string, string>;
+}
+
+function createDefaultWorkspace(displayName: string): LocalUserWorkspace {
+  const now = new Date().toISOString();
+  return {
+    settings: {
+      displayName,
+      autoSyncIntervalMinutes: 15,
+      maqamBaseUrl: 'https://elmakam.net/api/',
+      maqamEndpointPath: 'cars/admin-filter/availability-count',
+      rgBaseUrl: 'https://api.rentalgate.net/api/',
+      rgReadPath: '',
+      rgUpdatePath: '',
+      rgUpdateMethod: 'PUT',
+      rgDocsConfirmed: false,
+      singleCarTestPassed: false,
+      singleCarTestDetail: null,
+    },
+    maqamBranches: [...SANDBOX_MAQAM_BRANCHES],
+    rgBranches: [...SANDBOX_RG_BRANCHES],
+    maqamCars: [...SANDBOX_MAQAM_CARS],
+    rgCars: [...SANDBOX_RG_CARS],
+    maqamInventory: [...SANDBOX_MAQAM_INVENTORY],
+    rgInventory: [...SANDBOX_RG_INVENTORY],
+    branchMappings: [...INITIAL_BRANCH_MAPPINGS],
+    carMappings: [...INITIAL_CAR_MAPPINGS],
+    synonyms: [...DEFAULT_SYNONYMS],
+    syncHistory: [],
+    logs: [
+      {
+        id: `log-boot-${Date.now()}`,
+        timestamp: now,
+        level: 'info',
+        message:
+          'تم تفعيل لوحة التحكم السحابية. تبقى توكنات المقام وRental Gate محلياً داخل إضافة Chrome على كل جهاز ولا تُرسل إلى الخادم أبداً.',
+      },
+    ],
+  };
+}
+
+function getLocalDb(): LocalMemoryDb {
+  if (!globalForStore.__maqamLocalDb) {
+    globalForStore.__maqamLocalDb = {
+      users: new Map(),
+      usersByEmail: new Map(),
+      workspaces: new Map(),
+      devices: new Map(),
+      deviceByHash: new Map(),
+    };
+  }
+  return globalForStore.__maqamLocalDb;
+}
+
+function seedInitialDeviceForLocalUser(db: LocalMemoryDb, userId: string) {
+  const existing = Array.from(db.devices.values()).some((d) => d.userId === userId);
+  if (existing) return;
+  const pair = generateDevicePairingKey();
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const dev: LocalDeviceRecord = {
+    id,
+    userId,
+    deviceName: 'جهاز مكتب العمليات الرئيسي (Chrome)',
+    browserInfo: 'Google Chrome · Manifest V3',
+    pairingKeyHash: pair.hash,
+    pairingKeyPrefix: pair.prefix,
+    autoSyncEnabled: true,
+    maqamStatus: 'connected',
+    rgStatus: 'unconfigured',
+    lastHeartbeatAt: now,
+    lastSyncAt: null,
+    nextSyncAt: new Date(Date.now() + 15 * 60000).toISOString(),
+    revoked: false,
+    createdAt: now,
+  };
+  db.devices.set(id, dev);
+  db.deviceByHash.set(pair.hash, id);
+}
+
+// ============================================================================
+// Public Service Functions (Dual-Mode: Supabase Free OR Local Fallback)
+// ============================================================================
+export async function registerUser(email: string, password: string, displayName: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  const cleanName = displayName.trim() || cleanEmail.split('@')[0];
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('يرجى إدخال بريد إلكتروني صحيح.');
+  }
+  if (password.length < 6) {
+    throw new Error('يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.');
+  }
+
+  const sb = createSupabaseUserClient();
+  if (sb) {
+    const { data, error } = await sb.auth.signUp({
+      email: cleanEmail,
+      password,
+      options: { data: { display_name: cleanName } },
+    });
+    if (error || !data.user) {
+      throw new Error(error?.message || 'تعذر إنشاء الحساب في Supabase.');
+    }
+    const token = data.session?.access_token || '';
+    return {
+      user: {
+        id: data.user.id,
+        email: data.user.email || cleanEmail,
+        displayName: cleanName,
+        createdAt: data.user.created_at,
+      },
+      sessionToken: token,
+      requiresEmailConfirmation: !token,
+    };
+  }
+
+  // Local mode
+  const db = getLocalDb();
+  if (db.usersByEmail.has(cleanEmail)) {
+    throw new Error('هذا البريد الإلكتروني مسجل مسبقاً. يرجى تسجيل الدخول.');
+  }
+  const id = crypto.randomUUID();
+  const userRec: LocalUserRecord = {
+    id,
+    email: cleanEmail,
+    displayName: cleanName,
+    createdAt: new Date().toISOString(),
+    passwordHash: hashPassword(password),
+  };
+  db.users.set(id, userRec);
+  db.usersByEmail.set(cleanEmail, id);
+  db.workspaces.set(id, createDefaultWorkspace(cleanName));
+  seedInitialDeviceForLocalUser(db, id);
+
+  return {
+    user: { id: userRec.id, email: userRec.email, displayName: userRec.displayName, createdAt: userRec.createdAt },
+    sessionToken: signSessionToken(userRec.id, userRec.email),
+    requiresEmailConfirmation: false,
+  };
+}
+
+export async function loginUser(email: string, password: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !password) {
+    throw new Error('يرجى إدخال البريد الإلكتروني وكلمة المرور.');
+  }
+
+  const sb = createSupabaseUserClient();
+  if (sb) {
+    const { data, error } = await sb.auth.signInWithPassword({ email: cleanEmail, password });
+    if (error || !data.user || !data.session) {
+      throw new Error('بيانات الدخول غير صحيحة أو الحساب غير مؤكد بعد.');
+    }
+    const displayName =
+      (data.user.user_metadata?.display_name as string) || cleanEmail.split('@')[0];
+    return {
+      user: {
+        id: data.user.id,
+        email: data.user.email || cleanEmail,
+        displayName,
+        createdAt: data.user.created_at,
+      },
+      sessionToken: data.session.access_token,
+    };
+  }
+
+  const db = getLocalDb();
+  const userId = db.usersByEmail.get(cleanEmail);
+  if (!userId) {
+    throw new Error('الحساب غير موجود. يمكنك إنشاء حساب جديد الآن.');
+  }
+  const userRec = db.users.get(userId);
+  if (!userRec || !verifyPassword(password, userRec.passwordHash)) {
+    throw new Error('كلمة المرور غير صحيحة.');
+  }
+  return {
+    user: { id: userRec.id, email: userRec.email, displayName: userRec.displayName, createdAt: userRec.createdAt },
+    sessionToken: signSessionToken(userRec.id, userRec.email),
+  };
+}
+
+export async function authenticateBearerRequest(
+  authHeader: string | null
+): Promise<{ user: AccountUser; accessToken: string } | null> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  const sb = createSupabaseUserClient(token);
+  if (sb) {
+    const { data, error } = await sb.auth.getUser(token);
+    if (error || !data.user) return null;
+    return {
+      user: {
+        id: data.user.id,
+        email: data.user.email || '',
+        displayName:
+          (data.user.user_metadata?.display_name as string) ||
+          (data.user.email || '').split('@')[0],
+        createdAt: data.user.created_at,
+      },
+      accessToken: token,
+    };
+  }
+
+  const verified = verifySessionToken(token);
+  if (!verified) return null;
+  const db = getLocalDb();
+  let userRec = db.users.get(verified.sub);
+  if (!userRec) {
+    // Re-hydrate in-memory workspace cleanly if dev server hot-restarted while session token is still valid
+    userRec = {
+      id: verified.sub,
+      email: verified.email,
+      displayName: verified.email.split('@')[0],
+      createdAt: new Date().toISOString(),
+      passwordHash: '',
+    };
+    db.users.set(userRec.id, userRec);
+    db.usersByEmail.set(userRec.email, userRec.id);
+    if (!db.workspaces.has(userRec.id)) {
+      db.workspaces.set(userRec.id, createDefaultWorkspace(userRec.displayName));
+      seedInitialDeviceForLocalUser(db, userRec.id);
+    }
+  }
+  return {
+    user: {
+      id: userRec.id,
+      email: userRec.email,
+      displayName: userRec.displayName,
+      createdAt: userRec.createdAt,
+    },
+    accessToken: token,
+  };
+}
+
+export async function authenticateDeviceKey(
+  rawKey: string | null
+): Promise<{ userId: string; deviceId: string; deviceName: string } | null> {
+  if (!rawKey || !rawKey.trim()) return null;
+  const hashed = hashDeviceKey(rawKey);
+
+  const svc = createSupabaseServiceClient();
+  if (svc) {
+    const { data, error } = await svc
+      .from('connected_devices')
+      .select('id, user_id, device_name, revoked')
+      .eq('pairing_key_hash', hashed)
+      .eq('revoked', false)
+      .maybeSingle();
+    if (error || !data) return null;
+    return { userId: data.user_id, deviceId: data.id, deviceName: data.device_name };
+  }
+
+  const db = getLocalDb();
+  const deviceId = db.deviceByHash.get(hashed);
+  if (!deviceId) return null;
+  const dev = db.devices.get(deviceId);
+  if (!dev || dev.revoked) return null;
+  return { userId: dev.userId, deviceId: dev.id, deviceName: dev.deviceName };
+}
+
+export async function getWorkspaceForUser(
+  user: AccountUser,
+  accessToken: string
+): Promise<CloudWorkspaceSnapshot> {
+  const cfg = getSupabaseConfig();
+  const sb = createSupabaseUserClient(accessToken);
+
+  if (cfg.configured && sb) {
+    const [settingsRes, devicesRes, branchRes, carRes, synRes, runsRes, resultsRes, logsRes] =
+      await Promise.all([
+        sb.from('user_settings').select('*').eq('user_id', user.id).maybeSingle(),
+        sb.from('connected_devices').select('*').eq('user_id', user.id).order('created_at', { ascending: false }),
+        sb.from('branch_mappings').select('*').eq('user_id', user.id),
+        sb.from('car_mappings').select('*').eq('user_id', user.id),
+        sb.from('car_synonyms').select('*').eq('user_id', user.id),
+        sb.from('sync_runs').select('*').eq('user_id', user.id).order('created_at', { ascending: false }).limit(30),
+        sb.from('sync_results').select('*').eq('user_id', user.id).order('recorded_at', { ascending: false }).limit(250),
+        sb.from('operation_logs').select('*').eq('user_id', user.id).order('created_at', { ascending: false }).limit(60),
+      ]);
+
+    const s = settingsRes.data;
+    const settings: CloudUserSettings = {
+      displayName: s?.display_name || user.displayName,
+      autoSyncIntervalMinutes: s?.auto_sync_interval_minutes ?? 15,
+      maqamBaseUrl: s?.maqam_base_url || 'https://elmakam.net/api/',
+      maqamEndpointPath: s?.maqam_endpoint_path || 'cars/admin-filter/availability-count',
+      rgBaseUrl: s?.rg_base_url || 'https://api.rentalgate.net/api/',
+      rgReadPath: s?.rg_read_path || '',
+      rgUpdatePath: s?.rg_update_path || '',
+      rgUpdateMethod: (s?.rg_update_method as 'PUT' | 'PATCH' | 'POST') || 'PUT',
+      rgDocsConfirmed: Boolean(s?.rg_docs_confirmed),
+      singleCarTestPassed: Boolean(s?.single_car_test_passed),
+      singleCarTestDetail: s?.single_car_test_detail ?? null,
+    };
+
+    const resultsByRun = new Map<string, SyncReportRow[]>();
+    for (const r of resultsRes.data || []) {
+      const list = resultsByRun.get(r.run_id) || [];
+      list.push({
+        id: r.id,
+        timestamp: r.recorded_at,
+        branchName: r.branch_name,
+        maqamCarName: r.maqam_car_name,
+        rgCarName: r.rg_car_name,
+        previousRgCount: r.previous_rg_count,
+        newMaqamCount: r.new_maqam_count,
+        diff: r.diff,
+        status: r.status,
+        failureReason: r.failure_reason,
+        verifiedByReadBack: Boolean(r.verified_by_read_back),
+      });
+      resultsByRun.set(r.run_id, list);
+    }
+
+    const syncHistory: SyncRunSummary[] = (runsRes.data || []).map((run) => ({
+      runId: run.id,
+      startedAt: run.started_at,
+      finishedAt: run.finished_at,
+      mode: 'live',
+      isDryRun: Boolean(run.is_dry_run),
+      isSingleCarTest: Boolean(run.is_single_car_test),
+      updatedCount: run.updated_count,
+      unchangedCount: run.unchanged_count,
+      unmatchedCarsCount: run.unmatched_cars_count,
+      unmatchedBranchesCount: run.unmatched_branches_count,
+      errorCount: run.error_count,
+      skippedSafetyCount: run.skipped_safety_count,
+      rows: resultsByRun.get(run.id) || [],
+    }));
+
+    return {
+      user,
+      storageMode: 'supabase',
+      settings,
+      devices: (devicesRes.data || []).map((d) => ({
+        id: d.id,
+        deviceName: d.device_name,
+        browserInfo: d.browser_info,
+        pairingKeyPrefix: d.pairing_key_prefix,
+        autoSyncEnabled: Boolean(d.auto_sync_enabled),
+        maqamStatus: d.maqam_status,
+        rgStatus: d.rg_status,
+        lastHeartbeatAt: d.last_heartbeat_at,
+        lastSyncAt: d.last_sync_at,
+        nextSyncAt: d.next_sync_at,
+        revoked: Boolean(d.revoked),
+        createdAt: d.created_at,
+      })),
+      maqamBranches: SANDBOX_MAQAM_BRANCHES,
+      rgBranches: SANDBOX_RG_BRANCHES,
+      maqamCars: SANDBOX_MAQAM_CARS,
+      rgCars: SANDBOX_RG_CARS,
+      maqamInventory: SANDBOX_MAQAM_INVENTORY,
+      rgInventory: SANDBOX_RG_INVENTORY,
+      branchMappings: (branchRes.data || []).map((b) => ({
+        maqamBranchId: b.maqam_branch_id,
+        maqamBranchName: b.maqam_branch_name,
+        rgBranchId: b.rg_branch_id,
+        rgBranchName: b.rg_branch_name,
+        confirmed: Boolean(b.confirmed),
+        updatedAt: b.updated_at,
+      })),
+      carMappings: (carRes.data || []).map((c) => ({
+        maqamCarId: c.maqam_car_id,
+        maqamCarName: c.maqam_car_name,
+        maqamYear: c.maqam_year,
+        maqamCategory: c.maqam_category,
+        rgCarId: c.rg_car_id,
+        rgCarName: c.rg_car_name,
+        rgYear: c.rg_year,
+        rgCategory: c.rg_category,
+        confirmed: Boolean(c.confirmed),
+        confidenceScore: c.confidence_score ?? 100,
+        matchReason: c.match_reason || '',
+        updatedAt: c.updated_at,
+      })),
+      synonyms:
+        (synRes.data || []).length > 0
+          ? (synRes.data || []).map((sRow) => ({
+              id: sRow.id,
+              canonical: sRow.canonical,
+              aliases: sRow.aliases || [],
+            }))
+          : DEFAULT_SYNONYMS,
+      syncHistory,
+      logs: (logsRes.data || []).map((l) => ({
+        id: l.id,
+        timestamp: l.created_at,
+        level: l.level,
+        message: l.message,
+      })),
+    };
+  }
+
+  // Local mode
+  const db = getLocalDb();
+  let ws = db.workspaces.get(user.id);
+  if (!ws) {
+    ws = createDefaultWorkspace(user.displayName);
+    db.workspaces.set(user.id, ws);
+    seedInitialDeviceForLocalUser(db, user.id);
+  }
+  const devices = Array.from(db.devices.values())
+    .filter((d) => d.userId === user.id)
+    .map(({ userId: _uid, pairingKeyHash: _h, ...pub }) => pub);
+
+  return {
+    user,
+    storageMode: 'local',
+    settings: ws.settings,
+    devices,
+    maqamBranches: ws.maqamBranches,
+    rgBranches: ws.rgBranches,
+    maqamCars: ws.maqamCars,
+    rgCars: ws.rgCars,
+    maqamInventory: ws.maqamInventory,
+    rgInventory: ws.rgInventory,
+    branchMappings: ws.branchMappings,
+    carMappings: ws.carMappings,
+    synonyms: ws.synonyms,
+    syncHistory: ws.syncHistory,
+    logs: ws.logs,
+  };
+}
+
+export async function createPairedDevice(
+  user: AccountUser,
+  accessToken: string,
+  deviceName: string
+): Promise<{ device: ConnectedDevice; pairingKeyOnce: string }> {
+  const cleanName = deviceName.trim();
+  if (!cleanName) throw new Error('يرجى إدخال اسم الجهاز.');
+  const pair = generateDevicePairingKey();
+  const now = new Date().toISOString();
+
+  const sb = createSupabaseUserClient(accessToken);
+  if (sb) {
+    const { data, error } = await sb
+      .from('connected_devices')
+      .insert({
+        user_id: user.id,
+        device_name: cleanName,
+        browser_info: 'Google Chrome · Manifest V3',
+        pairing_key_hash: pair.hash,
+        pairing_key_prefix: pair.prefix,
+      })
+      .select()
+      .single();
+    if (error || !data) throw new Error('تعذر إنشاء مفتاح ربط الجهاز في Supabase.');
+    return {
+      device: {
+        id: data.id,
+        deviceName: data.device_name,
+        browserInfo: data.browser_info,
+        pairingKeyPrefix: data.pairing_key_prefix,
+        autoSyncEnabled: false,
+        maqamStatus: 'unconfigured',
+        rgStatus: 'unconfigured',
+        lastHeartbeatAt: null,
+        lastSyncAt: null,
+        nextSyncAt: null,
+        revoked: false,
+        createdAt: data.created_at,
+      },
+      pairingKeyOnce: pair.rawKey,
+    };
+  }
+
+  const db = getLocalDb();
+  const id = crypto.randomUUID();
+  const dev: LocalDeviceRecord = {
+    id,
+    userId: user.id,
+    deviceName: cleanName,
+    browserInfo: 'Google Chrome · Manifest V3',
+    pairingKeyHash: pair.hash,
+    pairingKeyPrefix: pair.prefix,
+    autoSyncEnabled: false,
+    maqamStatus: 'unconfigured',
+    rgStatus: 'unconfigured',
+    lastHeartbeatAt: null,
+    lastSyncAt: null,
+    nextSyncAt: null,
+    revoked: false,
+    createdAt: now,
+  };
+  db.devices.set(id, dev);
+  db.deviceByHash.set(pair.hash, id);
+
+  const ws = db.workspaces.get(user.id);
+  if (ws) {
+    ws.logs.unshift({
+      id: `log-${Date.now()}`,
+      timestamp: now,
+      level: 'info',
+      message: `تم إنشاء مفتاح ربط جديد للجهاز: ${cleanName}`,
+    });
+  }
+
+  const { userId: _uid, pairingKeyHash: _h, ...pub } = dev;
+  return { device: pub, pairingKeyOnce: pair.rawKey };
+}
+
+export async function revokePairedDevice(user: AccountUser, accessToken: string, deviceId: string) {
+  const sb = createSupabaseUserClient(accessToken);
+  if (sb) {
+    const { error } = await sb
+      .from('connected_devices')
+      .update({ revoked: true, auto_sync_enabled: false })
+      .eq('id', deviceId)
+      .eq('user_id', user.id);
+    if (error) throw new Error('تعذر إلغاء صلاحية الجهاز.');
+    return;
+  }
+
+  const db = getLocalDb();
+  const dev = db.devices.get(deviceId);
+  if (dev && dev.userId === user.id) {
+    dev.revoked = true;
+    dev.autoSyncEnabled = false;
+    db.deviceByHash.delete(dev.pairingKeyHash);
+  }
+}
+
+export async function updateMappingsAndSettings(
+  user: AccountUser,
+  accessToken: string,
+  payload: {
+    branchMappings?: BranchMapping[];
+    carMappings?: CarMapping[];
+    synonyms?: SynonymEntry[];
+    settings?: Partial<CloudUserSettings>;
+  }
+) {
+  assertNoExternalApiTokens(payload);
+  const now = new Date().toISOString();
+  const sb = createSupabaseUserClient(accessToken);
+
+  if (sb) {
+    if (payload.settings) {
+      await sb.from('user_settings').upsert({
+        user_id: user.id,
+        display_name: payload.settings.displayName ?? user.displayName,
+        auto_sync_interval_minutes: payload.settings.autoSyncIntervalMinutes ?? 15,
+        maqam_base_url: payload.settings.maqamBaseUrl ?? 'https://elmakam.net/api/',
+        maqam_endpoint_path: payload.settings.maqamEndpointPath ?? 'cars/admin-filter/availability-count',
+        rg_base_url: payload.settings.rgBaseUrl ?? 'https://api.rentalgate.net/api/',
+        rg_read_path: payload.settings.rgReadPath ?? '',
+        rg_update_path: payload.settings.rgUpdatePath ?? '',
+        rg_update_method: payload.settings.rgUpdateMethod ?? 'PUT',
+        rg_docs_confirmed: Boolean(payload.settings.rgDocsConfirmed),
+        single_car_test_passed: Boolean(payload.settings.singleCarTestPassed),
+        single_car_test_detail: payload.settings.singleCarTestDetail ?? null,
+        updated_at: now,
+      });
+    }
+    if (payload.branchMappings) {
+      await sb.from('branch_mappings').delete().eq('user_id', user.id);
+      if (payload.branchMappings.length > 0) {
+        await sb.from('branch_mappings').insert(
+          payload.branchMappings.map((b) => ({
+            user_id: user.id,
+            maqam_branch_id: b.maqamBranchId,
+            maqam_branch_name: b.maqamBranchName,
+            rg_branch_id: b.rgBranchId,
+            rg_branch_name: b.rgBranchName,
+            confirmed: b.confirmed,
+            updated_at: now,
+          }))
+        );
+      }
+    }
+    if (payload.carMappings) {
+      await sb.from('car_mappings').delete().eq('user_id', user.id);
+      if (payload.carMappings.length > 0) {
+        await sb.from('car_mappings').insert(
+          payload.carMappings.map((c) => ({
+            user_id: user.id,
+            maqam_car_id: c.maqamCarId,
+            maqam_car_name: c.maqamCarName,
+            maqam_year: c.maqamYear,
+            maqam_category: c.maqamCategory,
+            rg_car_id: c.rgCarId,
+            rg_car_name: c.rgCarName,
+            rg_year: c.rgYear,
+            rg_category: c.rgCategory,
+            confirmed: c.confirmed,
+            confidence_score: c.confidenceScore,
+            match_reason: c.matchReason,
+            updated_at: now,
+          }))
+        );
+      }
+    }
+    if (payload.synonyms) {
+      await sb.from('car_synonyms').delete().eq('user_id', user.id);
+      if (payload.synonyms.length > 0) {
+        await sb.from('car_synonyms').insert(
+          payload.synonyms.map((s) => ({
+            user_id: user.id,
+            canonical: s.canonical,
+            aliases: s.aliases,
+          }))
+        );
+      }
+    }
+    return;
+  }
+
+  const db = getLocalDb();
+  const ws = db.workspaces.get(user.id) ?? createDefaultWorkspace(user.displayName);
+  db.workspaces.set(user.id, ws);
+  if (payload.branchMappings) ws.branchMappings = payload.branchMappings;
+  if (payload.carMappings) ws.carMappings = payload.carMappings;
+  if (payload.synonyms) ws.synonyms = payload.synonyms;
+  if (payload.settings) {
+    ws.settings = { ...ws.settings, ...payload.settings };
+    const u = db.users.get(user.id);
+    if (u && payload.settings.displayName) u.displayName = payload.settings.displayName;
+  }
+}
+
+export async function recordDeviceHeartbeat(
+  auth: { userId: string; deviceId: string },
+  body: {
+    autoSyncEnabled?: boolean;
+    maqamStatus?: ConnectionState;
+    rgStatus?: ConnectionState;
+    lastSyncAt?: string | null;
+    nextSyncAt?: string | null;
+    browserInfo?: string;
+  }
+) {
+  assertNoExternalApiTokens(body);
+  const now = new Date().toISOString();
+  const svc = createSupabaseServiceClient();
+
+  if (svc) {
+    await svc
+      .from('connected_devices')
+      .update({
+        auto_sync_enabled: Boolean(body.autoSyncEnabled),
+        maqam_status: body.maqamStatus || 'unconfigured',
+        rg_status: body.rgStatus || 'unconfigured',
+        last_heartbeat_at: now,
+        last_sync_at: body.lastSyncAt ?? null,
+        next_sync_at: body.nextSyncAt ?? null,
+        browser_info: body.browserInfo || 'Google Chrome · Manifest V3',
+      })
+      .eq('id', auth.deviceId)
+      .eq('user_id', auth.userId);
+
+    const [branches, cars, synonyms, settings] = await Promise.all([
+      svc.from('branch_mappings').select('*').eq('user_id', auth.userId).eq('confirmed', true),
+      svc.from('car_mappings').select('*').eq('user_id', auth.userId).eq('confirmed', true),
+      svc.from('car_synonyms').select('*').eq('user_id', auth.userId),
+      svc.from('user_settings').select('*').eq('user_id', auth.userId).maybeSingle(),
+    ]);
+
+    return {
+      branchMappings: branches.data || [],
+      carMappings: cars.data || [],
+      synonyms: synonyms.data || [],
+      settings: settings.data || null,
+    };
+  }
+
+  const db = getLocalDb();
+  const dev = db.devices.get(auth.deviceId);
+  if (dev && dev.userId === auth.userId) {
+    dev.autoSyncEnabled = Boolean(body.autoSyncEnabled);
+    if (body.maqamStatus) dev.maqamStatus = body.maqamStatus;
+    if (body.rgStatus) dev.rgStatus = body.rgStatus;
+    dev.lastHeartbeatAt = now;
+    if (body.lastSyncAt !== undefined) dev.lastSyncAt = body.lastSyncAt;
+    if (body.nextSyncAt !== undefined) dev.nextSyncAt = body.nextSyncAt;
+    if (body.browserInfo) dev.browserInfo = body.browserInfo;
+  }
+  const ws = db.workspaces.get(auth.userId);
+  return {
+    branchMappings: ws?.branchMappings.filter((b) => b.confirmed) || [],
+    carMappings: ws?.carMappings.filter((c) => c.confirmed) || [],
+    synonyms: ws?.synonyms || DEFAULT_SYNONYMS,
+    settings: ws?.settings || null,
+  };
+}
+
+export async function recordSyncReport(
+  userId: string,
+  accessToken: string | null,
+  deviceInfo: { deviceId?: string; deviceName?: string },
+  summary: SyncRunSummary,
+  updatedRgInventory?: InventoryRecord[]
+) {
+  assertNoExternalApiTokens(summary);
+
+  // Sanitize all text fields to guarantee zero token leaks
+  const safeRows: SyncReportRow[] = summary.rows.map((r) => ({
+    ...r,
+    failureReason: r.failureReason ? sanitizeMessage(r.failureReason, []) : null,
+  }));
+  const safeSummary: SyncRunSummary = { ...summary, rows: safeRows };
+
+  const client = accessToken ? createSupabaseUserClient(accessToken) : createSupabaseServiceClient();
+  if (client) {
+    const { data: runRow, error: runErr } = await client
+      .from('sync_runs')
+      .insert({
+        user_id: userId,
+        device_id: deviceInfo.deviceId || null,
+        device_name: deviceInfo.deviceName || 'Chrome Extension',
+        started_at: safeSummary.startedAt,
+        finished_at: safeSummary.finishedAt,
+        is_dry_run: safeSummary.isDryRun,
+        is_single_car_test: safeSummary.isSingleCarTest,
+        updated_count: safeSummary.updatedCount,
+        unchanged_count: safeSummary.unchangedCount,
+        unmatched_cars_count: safeSummary.unmatchedCarsCount,
+        unmatched_branches_count: safeSummary.unmatchedBranchesCount,
+        error_count: safeSummary.errorCount,
+        skipped_safety_count: safeSummary.skippedSafetyCount,
+      })
+      .select()
+      .single();
+
+    if (runErr || !runRow) throw new Error('تعذر حفظ سجل المزامنة في قاعدة البيانات.');
+
+    if (safeRows.length > 0) {
+      await client.from('sync_results').insert(
+        safeRows.map((row) => ({
+          run_id: runRow.id,
+          user_id: userId,
+          recorded_at: row.timestamp,
+          branch_name: row.branchName,
+          maqam_car_name: row.maqamCarName,
+          rg_car_name: row.rgCarName,
+          previous_rg_count: row.previousRgCount,
+          new_maqam_count: row.newMaqamCount,
+          diff: row.diff,
+          status: row.status,
+          failure_reason: row.failureReason,
+          verified_by_read_back: row.verifiedByReadBack,
+        }))
+      );
+    }
+
+    if (safeSummary.isSingleCarTest && safeSummary.updatedCount > 0 && safeSummary.errorCount === 0) {
+      await client
+        .from('user_settings')
+        .upsert({ user_id: userId, single_car_test_passed: true, updated_at: new Date().toISOString() });
+    }
+
+    await client.from('operation_logs').insert({
+      user_id: userId,
+      device_id: deviceInfo.deviceId || null,
+      level: safeSummary.errorCount > 0 ? 'warning' : 'success',
+      message: `تقرير مزامنة (${safeSummary.isDryRun ? 'معاينة' : safeSummary.isSingleCarTest ? 'اختبار سيارة واحدة' : 'مزامنة فعلية'}): تحديث ${safeSummary.updatedCount} · بدون تغيير ${safeSummary.unchangedCount} · أخطاء ${safeSummary.errorCount}`,
+    });
+    return;
+  }
+
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return;
+  ws.syncHistory = [safeSummary, ...ws.syncHistory].slice(0, 50);
+  if (updatedRgInventory && !safeSummary.isDryRun) {
+    ws.rgInventory = updatedRgInventory;
+  }
+  if (safeSummary.isSingleCarTest && safeSummary.updatedCount > 0 && safeSummary.errorCount === 0) {
+    ws.settings.singleCarTestPassed = true;
+    const first = safeSummary.rows.find((r) => r.status === 'updated');
+    ws.settings.singleCarTestDetail = first
+      ? `${first.rgCarName} (${first.branchName}): تم التحديث من ${first.previousRgCount} إلى ${first.newMaqamCount} وتم التحقق بإعادة القراءة.`
+      : 'تم اجتياز اختبار السيارة الواحدة.';
+  }
+  ws.logs.unshift({
+    id: `log-${Date.now()}`,
+    timestamp: safeSummary.finishedAt,
+    level: safeSummary.errorCount > 0 ? 'warning' : 'success',
+    message: `(${deviceInfo.deviceName || 'لوحة التحكم'}) ${safeSummary.isDryRun ? 'معاينة Dry Run' : safeSummary.isSingleCarTest ? 'اختبار سيارة واحدة' : 'مزامنة'}: تحديث ${safeSummary.updatedCount} · بدون تغيير ${safeSummary.unchangedCount} · أخطاء ${safeSummary.errorCount}`,
+  });
+
+  // Update first active local device timestamps
+  for (const dev of db.devices.values()) {
+    if (dev.userId === userId && !dev.revoked) {
+      dev.lastSyncAt = safeSummary.finishedAt;
+      dev.lastHeartbeatAt = safeSummary.finishedAt;
+      if (dev.autoSyncEnabled) {
+        dev.nextSyncAt = new Date(Date.now() + ws.settings.autoSyncIntervalMinutes * 60000).toISOString();
+      }
+      break;
+    }
+  }
+}

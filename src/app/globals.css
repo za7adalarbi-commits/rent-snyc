@@ -1,13 +1,12 @@
 @import "tailwindcss";
 
-@theme {
-  --font-sans: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+@theme inline {
+  --font-sans: var(--font-arabic), "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-mono), "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
 @layer base {
   html {
-    font-family: var(--font-sans);
     direction: rtl;
     scroll-behavior: smooth;
   }
@@ -17,7 +16,6 @@
   }
 }
 
-/* Smooth reduced-motion compliance */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

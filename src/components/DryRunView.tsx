@@ -1,10 +1,13 @@
+'use client';
+
 import { useState } from 'react';
 import { Eye, ShieldCheck, CheckCircle2, Play } from 'lucide-react';
-import type { DryRunItem, PersistedSyncState } from '../core/types';
-import { STATUS_LABELS_AR } from '../core/syncEngine';
+import type { DryRunItem } from '@/core/types';
+import type { CloudWorkspaceSnapshot } from '@/lib/serverStore';
+import { STATUS_LABELS_AR } from '@/core/syncEngine';
 
 interface DryRunViewProps {
-  state: PersistedSyncState;
+  state: CloudWorkspaceSnapshot;
   dryRunPlan: DryRunItem[];
   isSyncing: boolean;
   onRunDryRunLog: () => Promise<void>;
@@ -52,7 +55,7 @@ export function DryRunView({
             </button>
             <button
               type="button"
-              disabled={isSyncing || !state.singleCarTestPassed || updatableItems.length === 0}
+              disabled={isSyncing || !state.settings.singleCarTestPassed || updatableItems.length === 0}
               onClick={() => void onRunFullSync()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
             >
@@ -84,26 +87,26 @@ export function DryRunView({
         {/* Single-Car Approval Status */}
         <div
           className={`mt-4 flex flex-col gap-3 rounded-lg border p-4 sm:flex-row sm:items-center sm:justify-between ${
-            state.singleCarTestPassed
+            state.settings.singleCarTestPassed
               ? 'border-emerald-200 bg-emerald-50/60 text-emerald-950'
               : 'border-amber-200 bg-amber-50/60 text-amber-950'
           }`}
         >
           <div className="flex items-start gap-2.5 text-sm">
-            {state.singleCarTestPassed ? (
+            {state.settings.singleCarTestPassed ? (
               <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700" aria-hidden="true" />
             ) : (
               <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" aria-hidden="true" />
             )}
             <div>
               <div className="font-bold">
-                {state.singleCarTestPassed
+                {state.settings.singleCarTestPassed
                   ? 'تم اجتياز اختبار تحديث السيارة الواحدة والتحقق بإعادة القراءة'
                   : 'الخطوة الإلزامية قبل التحديث الجماعي: اختبار تحديث سيارة واحدة بموافقتك'}
               </div>
               <div className="mt-0.5 text-xs opacity-90">
-                {state.singleCarTestPassed
-                  ? state.singleCarTestDetail || 'يمكنك الآن تنفيذ المزامنة الكاملة أو تشغيل المزامنة التلقائية بأمان.'
+                {state.settings.singleCarTestPassed
+                  ? state.settings.singleCarTestDetail || 'يمكنك الآن تنفيذ المزامنة الكاملة أو تشغيل المزامنة التلقائية بأمان.'
                   : 'اضغط على «اختبار تحديث هذه السيارة» بجانب أي سيارة مؤهلة في الجدول أدناه للموافقة عليها والتحقق من نجاح إعادة قراءة العدد الجديد.'}
               </div>
             </div>

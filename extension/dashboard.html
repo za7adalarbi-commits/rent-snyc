@@ -47,7 +47,26 @@
         <!-- Tab 2: Tokens & API Discovery -->
         <section id="tab-tokens" class="tab-panel">
           <div class="security-banner">
-            <strong>ملاحظة أمان التخزين المحلي:</strong> يتم حفظ التوكنات داخل <code>chrome.storage.local</code> على جهازك فقط ولا تُرسل لأي طرف ثالث. يُرجى العلم أن التخزين المحلي في متصفح Chrome ليس مشفراً افتراضياً؛ لذا لا تشارك جهازك ولا تعرّض التوكن للعامة.
+            <strong>ملاحظة أمان التخزين المحلي:</strong> تبقى توكنات المقام وRental Gate محفوظة محلياً داخل <code>chrome.storage.local</code> على هذا الجهاز فقط، ولا تُرسل أبداً إلى Vercel أو Supabase أو GitHub. يُرجى العلم أن التخزين المحلي في متصفح Chrome ليس مشفراً افتراضياً.
+          </div>
+
+          <div class="card">
+            <h2>الربط مع لوحة تحكم Vercel (لمزامنة التقارير والمطابقات فقط — بدون توكنات)</h2>
+            <div class="two-col">
+              <label class="field">
+                <span>رابط لوحة تحكم Vercel (HTTPS)</span>
+                <input id="cloudDashboardUrl" type="url" dir="ltr" placeholder="https://your-project.vercel.app" />
+              </label>
+              <label class="field">
+                <span>مفتاح ربط الجهاز (من صفحة الأجهزة في لوحة Vercel)</span>
+                <input id="cloudDeviceKey" type="password" dir="ltr" placeholder="mqrg_dev_..." autocomplete="off" />
+              </label>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btnSaveCloudLink" class="btn btn-primary">حفظ الربط ومزامنة المطابقات</button>
+              <button type="button" id="btnUnlinkCloud" class="btn btn-danger">فصل الربط</button>
+            </div>
+            <div id="cloudLinkMeta" class="conn-meta"></div>
           </div>
 
           <div class="two-col">

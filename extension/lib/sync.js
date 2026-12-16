@@ -7,6 +7,7 @@ import {
   sanitizeText,
 } from './api.js';
 import { DEFAULT_SYNONYMS } from './matching.js';
+import { sendHeartbeatAndPullMappings, uploadSanitizedSyncReport } from './cloudBridge.js';
 
 export const STORAGE_KEY = 'maqam_rg_sync_state_v1';
 
@@ -23,6 +24,13 @@ export const STATUS_AR = {
 
 export function createDefaultExtensionState() {
   return {
+    cloudLink: {
+      dashboardUrl: '',
+      deviceKey: '',
+      lastSyncedAt: null,
+      status: 'unlinked',
+      deviceName: '',
+    },
     maqamConnection: {
       baseUrl: 'https://elmakam.net/api/',
       endpointPath: 'cars/admin-filter/availability-count',
@@ -258,6 +266,31 @@ export async function runFullSyncCycle({ isDryRun = false, singleTargetKey = nul
   await saveState(state);
 
   try {
+    // Optional: Pull latest confirmed mappings & report status to Vercel Dashboard (zero tokens sent)
+    const cloudSync = await sendHeartbeatAndPullMappings(state);
+    if (cloudSync.ok && cloudSync.data) {
+      if (Array.isArray(cloudSync.data.branchMappings) && cloudSync.data.branchMappings.length > 0) {
+        state.branchMappings = cloudSync.data.branchMappings.map((b) => ({
+          maqamBranchId: b.maqamBranchId ?? b.maqam_branch_id,
+          maqamBranchName: b.maqamBranchName ?? b.maqam_branch_name,
+          rgBranchId: b.rgBranchId ?? b.rg_branch_id,
+          rgBranchName: b.rgBranchName ?? b.rg_branch_name,
+          confirmed: true,
+        }));
+      }
+      if (Array.isArray(cloudSync.data.carMappings) && cloudSync.data.carMappings.length > 0) {
+        state.carMappings = cloudSync.data.carMappings.map((c) => ({
+          maqamCarId: c.maqamCarId ?? c.maqam_car_id,
+          maqamCarName: c.maqamCarName ?? c.maqam_car_name,
+          rgCarId: c.rgCarId ?? c.rg_car_id,
+          rgCarName: c.rgCarName ?? c.rg_car_name,
+          confirmed: true,
+        }));
+      }
+      state.cloudLink.lastSyncedAt = new Date().toISOString();
+      state.cloudLink.status = 'linked';
+    }
+
     // Safety gate: block batch updates before single-car verification succeeds
     if (!isDryRun && !singleTargetKey && !state.singleCarTestPassed) {
       state = appendLog(state, 'warning', 'تم إيقاف المزامنة الجماعية للحماية: يجب إتمام اختبار تحديث سيارة واحدة بنجاح أولاً.');
@@ -399,6 +432,8 @@ export async function runFullSyncCycle({ isDryRun = false, singleTargetKey = nul
 
     state.lastSyncAt = finishedAt;
     state.syncHistory = [summary, ...(state.syncHistory || [])].slice(0, 50);
+    await uploadSanitizedSyncReport(state, summary);
+    await sendHeartbeatAndPullMappings(state);
     state = appendLog(
       state,
       summary.errorCount > 0 ? 'warning' : 'success',

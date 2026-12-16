@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "مزامنة المقام مع Rental Gate",
   "short_name": "Maqam-RG Sync",
-  "version": "1.0.0",
-  "description": "مزامنة مخزون السيارات المتاحة من نظام المقام إلى نظام Rental Gate تلقائياً كل 15 دقيقة بدقة وأمان.",
+  "version": "2.0.0",
+  "description": "مزامنة مخزون السيارات المتاحة من نظام المقام إلى نظام Rental Gate تلقائياً كل 15 دقيقة مع ربط آمن بلوحة تحكم Vercel.",
   "permissions": [
     "storage",
     "alarms"
@@ -12,7 +12,8 @@
     "https://elmakam.net/*",
     "https://admin.almaqamrc.com.sa/*",
     "https://api.rentalgate.net/*",
-    "https://admin.rentalgate.net/*"
+    "https://admin.rentalgate.net/*",
+    "https://*.vercel.app/*"
   ],
   "background": {
     "service_worker": "background.js",

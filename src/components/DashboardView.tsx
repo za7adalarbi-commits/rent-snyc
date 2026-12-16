@@ -1,40 +1,46 @@
-import { Play, Square, RefreshCw, ArrowLeft } from 'lucide-react';
-import type { DryRunItem, PersistedSyncState } from '../core/types';
-import { formatArDateTime } from '../state/useSyncStore';
+'use client';
+
+import { RefreshCw, ArrowLeft, Monitor, Download } from 'lucide-react';
+import type { DryRunItem } from '@/core/types';
+import type { CloudWorkspaceSnapshot } from '@/lib/serverStore';
+import { formatArDateTime } from '@/core/format';
 import type { NavTab } from './Sidebar';
 
 interface DashboardViewProps {
-  state: PersistedSyncState;
+  workspace: CloudWorkspaceSnapshot;
   dryRunPlan: DryRunItem[];
-  isSyncing: boolean;
-  onStartAuto: () => void;
-  onStopAuto: () => void;
-  onSyncNow: () => void;
+  isRefreshing: boolean;
+  onRefreshWorkspace: () => Promise<void>;
   onNavigate: (tab: NavTab) => void;
 }
 
 const CONN_LABELS: Record<string, { label: string; color: string }> = {
-  unconfigured: { label: 'غير مُعد بعد', color: 'text-slate-600' },
+  unconfigured: { label: 'غير مُعد بعد محلياً', color: 'text-slate-600' },
   testing: { label: 'جارٍ الفحص...', color: 'text-amber-700' },
-  connected: { label: 'متصل بنجاح', color: 'text-emerald-700' },
+  connected: { label: 'متصل بنجاح (عبر Chrome)', color: 'text-emerald-700' },
   expired: { label: 'انتهت صلاحية التوكن', color: 'text-red-700' },
   error: { label: 'خطأ في الاتصال', color: 'text-red-700' },
 };
 
 export function DashboardView({
-  state,
+  workspace,
   dryRunPlan,
-  isSyncing,
-  onStartAuto,
-  onStopAuto,
-  onSyncNow,
+  isRefreshing,
+  onRefreshWorkspace,
   onNavigate,
 }: DashboardViewProps) {
-  const lastRun = state.syncHistory[0];
-  const matchedCars = state.carMappings.filter((c) => c.confirmed).length;
-  const matchedBranches = state.branchMappings.filter((b) => b.confirmed).length;
-  const unmatchedCars = Math.max(0, state.maqamCars.length - matchedCars);
-  const unmatchedBranches = Math.max(0, state.maqamBranches.length - matchedBranches);
+  const activeDevices = workspace.devices.filter((d) => !d.revoked);
+  const autoSyncDevices = activeDevices.filter((d) => d.autoSyncEnabled);
+  const primaryDevice = activeDevices[0] ?? null;
+
+  const lastRun = workspace.syncHistory[0] ?? null;
+  const lastSyncAt = lastRun?.finishedAt ?? primaryDevice?.lastSyncAt ?? null;
+  const nextSyncAt = autoSyncDevices[0]?.nextSyncAt ?? null;
+
+  const matchedCars = workspace.carMappings.filter((c) => c.confirmed).length;
+  const matchedBranches = workspace.branchMappings.filter((b) => b.confirmed).length;
+  const unmatchedCars = Math.max(0, workspace.maqamCars.length - matchedCars);
+  const unmatchedBranches = Math.max(0, workspace.maqamBranches.length - matchedBranches);
 
   const updatedCount = lastRun
     ? lastRun.updatedCount
@@ -44,77 +50,92 @@ export function DashboardView({
     : dryRunPlan.filter((i) => i.status === 'unchanged').length;
   const errorCount = lastRun ? lastRun.errorCount : 0;
 
-  const maqamMeta = CONN_LABELS[state.maqamConnection.status] ?? CONN_LABELS.unconfigured;
-  const rgMeta = CONN_LABELS[state.rgConnection.status] ?? CONN_LABELS.unconfigured;
+  // Aggregate system connection states reported by active Chrome devices
+  const maqamState = activeDevices.some((d) => d.maqamStatus === 'connected')
+    ? 'connected'
+    : activeDevices.some((d) => d.maqamStatus === 'expired')
+      ? 'expired'
+      : activeDevices.some((d) => d.maqamStatus === 'error')
+        ? 'error'
+        : 'unconfigured';
+
+  const rgState = activeDevices.some((d) => d.rgStatus === 'connected')
+    ? 'connected'
+    : activeDevices.some((d) => d.rgStatus === 'expired')
+      ? 'expired'
+      : activeDevices.some((d) => d.rgStatus === 'error')
+        ? 'error'
+        : 'unconfigured';
+
+  const maqamMeta = CONN_LABELS[maqamState] ?? CONN_LABELS.unconfigured;
+  const rgMeta = CONN_LABELS[rgState] ?? CONN_LABELS.unconfigured;
 
   return (
     <div className="space-y-6">
-      {/* Primary Auto-Sync & Execution Control Strip */}
+      {/* Primary Cloud Sync & Chrome Alarms Overview Strip */}
       <section className="rounded-lg border border-slate-200 bg-white p-6">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="text-xs font-medium text-slate-500">
-              التحكم بالمزامنة الدورية (Chrome Alarms · كل 15 دقيقة)
+              المزامنة التلقائية عبر إضافة Chrome (Chrome Alarms · كل {workspace.settings.autoSyncIntervalMinutes} دقيقة · بدون Vercel Cron)
             </div>
             <h2 className="mt-1 text-xl font-bold text-slate-900">
-              {state.autoSyncEnabled
-                ? 'المزامنة التلقائية قيد التشغيل'
-                : 'المزامنة التلقائية متوقفة حالياً'}
+              {autoSyncDevices.length > 0
+                ? `المزامنة التلقائية مفعّلة على ${autoSyncDevices.length} جهاز (أثناء تشغيل Chrome)`
+                : 'لا يوجد جهاز متصل بالمزامنة التلقائية حالياً'}
             </h2>
             <div className="mt-2 flex flex-col gap-1 text-sm text-slate-600 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-3">
               <span>
-                آخر مزامنة:{' '}
+                آخر مزامنة مسجلة:{' '}
                 <strong className="font-mono tabular-nums text-slate-900">
-                  {formatArDateTime(state.lastSyncAt)}
+                  {formatArDateTime(lastSyncAt)}
                 </strong>
               </span>
               <span aria-hidden="true" className="hidden text-slate-300 sm:inline">
                 ·
               </span>
               <span>
-                المزامنة القادمة:{' '}
+                الموعد المتوقع التالي:{' '}
                 <strong className="font-mono tabular-nums text-slate-900">
-                  {state.autoSyncEnabled ? formatArDateTime(state.nextSyncAt) : 'غير مجدولة'}
+                  {nextSyncAt ? formatArDateTime(nextSyncAt) : 'يُجدول عند فتح Chrome'}
                 </strong>
               </span>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="flex w-full shrink-0 flex-col gap-2.5 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
             <button
               type="button"
-              onClick={onStartAuto}
-              disabled={state.autoSyncEnabled}
-              className="inline-flex items-center gap-2 rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+              onClick={() => void onRefreshWorkspace()}
+              disabled={isRefreshing}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap sm:w-auto"
             >
-              <Play className="h-4 w-4" aria-hidden="true" />
-              تشغيل المزامنة التلقائية
+              <RefreshCw className={`h-4 w-4 ${isRefreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
+              تحديث الحالة السحابية
             </button>
             <button
               type="button"
-              onClick={onStopAuto}
-              disabled={!state.autoSyncEnabled}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+              onClick={() => onNavigate('devices')}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-teal-800 whitespace-nowrap sm:w-auto"
             >
-              <Square className="h-4 w-4" aria-hidden="true" />
-              إيقاف المزامنة التلقائية
+              <Monitor className="h-4 w-4" aria-hidden="true" />
+              إدارة أجهزة Chrome ({activeDevices.length})
             </button>
-            <button
-              type="button"
-              onClick={onSyncNow}
-              disabled={isSyncing}
-              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+            <a
+              href="/api/extension/download-zip"
+              download="maqam-rentalgate-sync-extension.zip"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap sm:w-auto"
             >
-              <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-              {isSyncing ? 'جارٍ المزامنة...' : 'مزامنة الآن'}
-            </button>
+              <Download className="h-4 w-4" aria-hidden="true" />
+              تحميل الإضافة ZIP
+            </a>
           </div>
         </div>
 
-        {!state.singleCarTestPassed && (
+        {!workspace.settings.singleCarTestPassed && (
           <div className="mt-5 flex flex-col justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50/70 px-4 py-3 sm:flex-row sm:items-center">
             <div className="text-sm text-amber-900">
-              <strong>بوابة الحماية مفعّلة:</strong> لن يتم تنفيذ تحديث جماعي قبل مراجعة وضع المعاينة (Dry Run) وإتمام اختبار تحديث سيارة واحدة بموافقتك وإعادة القراءة للتحقق.
+              <strong>بوابة الحماية مفعّلة:</strong> راجع وضع المعاينة (Dry Run) وأتمّ اختبار تحديث سيارة واحدة بموافقتك وإعادة القراءة قبل التحديث الجماعي.
             </div>
             <button
               type="button"
@@ -128,31 +149,31 @@ export function DashboardView({
         )}
       </section>
 
-      {/* Connection Health Row */}
+      {/* Connection Health Row (Reported by Chrome Devices — Tokens NEVER leave Chrome) */}
       <section className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div className="rounded-lg border border-slate-200 bg-white p-5">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="text-xs text-slate-500">المصدر — نظام المقام</div>
+              <div className="text-xs text-slate-500">المصدر — نظام المقام (التوكن محلي في Chrome)</div>
               <div className={`mt-1 text-base font-bold ${maqamMeta.color}`}>
                 {maqamMeta.label}
               </div>
               <div className="mt-1.5 break-all text-right font-mono text-xs text-slate-500" dir="ltr">
-                https://elmakam.net/api/cars/admin-filter/availability-count
+                https://elmakam.net/api/cars/admin-filter/availability-count?page=0&amp;size=50
               </div>
             </div>
             <button
               type="button"
-              onClick={() => onNavigate('tokens')}
+              onClick={() => onNavigate('devices')}
               className="shrink-0 text-xs font-semibold text-teal-700 hover:text-teal-900 whitespace-nowrap"
             >
-              إعدادات الاتصال
+              حالة الأجهزة
             </button>
           </div>
           <div className="mt-3 border-t border-slate-100 pt-3 text-xs text-slate-500">
-            آخر اتصال ناجح:{' '}
+            آخر نبضة اتصال من إضافة Chrome:{' '}
             <span className="font-mono tabular-nums text-slate-700">
-              {formatArDateTime(state.maqamConnection.lastSuccessAt)}
+              {formatArDateTime(primaryDevice?.lastHeartbeatAt)}
             </span>
           </div>
         </div>
@@ -160,7 +181,7 @@ export function DashboardView({
         <div className="rounded-lg border border-slate-200 bg-white p-5">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="text-xs text-slate-500">النظام المستهدف — Rental Gate</div>
+              <div className="text-xs text-slate-500">النظام المستهدف — Rental Gate (التوكن محلي في Chrome)</div>
               <div className={`mt-1 text-base font-bold ${rgMeta.color}`}>
                 {rgMeta.label}
               </div>
@@ -170,44 +191,41 @@ export function DashboardView({
             </div>
             <button
               type="button"
-              onClick={() => onNavigate('tokens')}
+              onClick={() => onNavigate('account')}
               className="shrink-0 text-xs font-semibold text-teal-700 hover:text-teal-900 whitespace-nowrap"
             >
-              إعدادات API والتوكن
+              مسارات API
             </button>
           </div>
           <div className="mt-3 border-t border-slate-100 pt-3 text-xs text-slate-500">
-            آخر اتصال ناجح:{' '}
-            <span className="font-mono tabular-nums text-slate-700">
-              {formatArDateTime(state.rgConnection.lastSuccessAt)}
+            حالة توثيق مسار التعديل:{' '}
+            <span className="font-semibold text-slate-700">
+              {workspace.settings.rgDocsConfirmed
+                ? 'تم تأكيد المسار الرسمي'
+                : 'بانتظار توثيق مسار تعديل المخزون الرسمي'}
             </span>
-            {state.mode === 'live' && !state.rgEndpoints.docsConfirmed && (
-              <span className="mr-2 font-medium text-amber-700">
-                · بانتظار توثيق مسار تعديل المخزون
-              </span>
-            )}
           </div>
         </div>
       </section>
 
-      {/* Full Requested KPI Grid — Tabular Numerals, Zero Pills */}
+      {/* Full KPI Grid — Tabular Numerals, Zero Pills */}
       <section aria-label="إحصائيات المخزون والمزامنة">
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
           <KpiCell
             label="السيارات المطابقة"
             value={matchedCars}
-            sub={`من أصل ${state.maqamCars.length} في المقام`}
+            sub={`من أصل ${workspace.maqamCars.length} في المقام`}
           />
           <KpiCell
             label="الفروع المطابقة"
             value={matchedBranches}
-            sub={`من أصل ${state.maqamBranches.length} في المقام`}
+            sub={`من أصل ${workspace.maqamBranches.length} في المقام`}
           />
           <KpiCell
             label={lastRun ? 'السيارات التي تم تحديثها' : 'مؤهلة للتحديث (معاينة)'}
             value={updatedCount}
             tone="success"
-            sub={lastRun ? 'في آخر عملية مزامنة' : 'تنتظر تنفيذ المزامنة'}
+            sub={lastRun ? 'في آخر تقرير مزامنة' : 'تنتظر تنفيذ المزامنة'}
           />
           <KpiCell
             label="سيارات لم تتغير"
@@ -240,10 +258,53 @@ export function DashboardView({
         </div>
       </section>
 
+      {/* Connected Chrome Devices Quick Summary */}
+      <section className="rounded-lg border border-slate-200 bg-white">
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+          <h3 className="text-base font-bold text-slate-900">
+            الأجهزة المتصلة بإضافة Chrome ({activeDevices.length})
+          </h3>
+          <button
+            type="button"
+            onClick={() => onNavigate('devices')}
+            className="text-xs font-semibold text-teal-700 hover:text-teal-900"
+          >
+            ربط جهاز جديد / إدارة المفاتيح
+          </button>
+        </div>
+        <div className="divide-y divide-slate-100">
+          {activeDevices.length === 0 ? (
+            <div className="px-5 py-6 text-sm text-slate-500">
+              لم يتم ربط أي جهاز بعد. انتقل إلى «الأجهزة المتصلة (Chrome)» لإنشاء مفتاح ربط الجهاز.
+            </div>
+          ) : (
+            activeDevices.slice(0, 4).map((dev) => (
+              <div
+                key={dev.id}
+                className="flex flex-col gap-2 px-5 py-3.5 text-sm sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div>
+                  <div className="font-semibold text-slate-900">{dev.deviceName}</div>
+                  <div className="text-xs text-slate-500">
+                    {dev.browserInfo} ·{' '}
+                    <span className={dev.autoSyncEnabled ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
+                      {dev.autoSyncEnabled ? 'مزامنة تلقائية كل 15 د' : 'مزامنة يدوية فقط'}
+                    </span>
+                  </div>
+                </div>
+                <div className="font-mono text-xs tabular-nums text-slate-500">
+                  آخر نبضة: {formatArDateTime(dev.lastHeartbeatAt)}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+
       {/* Recent Operations Log */}
       <section className="rounded-lg border border-slate-200 bg-white">
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
-          <h3 className="text-base font-bold text-slate-900">سجل العمليات الأخير</h3>
+          <h3 className="text-base font-bold text-slate-900">سجل العمليات والأخطاء الأخير</h3>
           <button
             type="button"
             onClick={() => onNavigate('reports')}
@@ -253,8 +314,11 @@ export function DashboardView({
           </button>
         </div>
         <div className="divide-y divide-slate-100">
-          {state.logs.slice(0, 8).map((log) => (
-            <div key={log.id} className="flex flex-col gap-1 px-5 py-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+          {workspace.logs.slice(0, 8).map((log) => (
+            <div
+              key={log.id}
+              className="flex flex-col gap-1 px-5 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
+            >
               <div className="flex items-center gap-3">
                 <span
                   className={`text-xs font-semibold ${

@@ -1,10 +1,12 @@
+'use client';
+
 import { useState } from 'react';
 import { Check, Trash2, Edit3 } from 'lucide-react';
-import type { PersistedSyncState } from '../core/types';
-import { suggestBranchMatch } from '../core/matching';
+import type { CloudWorkspaceSnapshot } from '@/lib/serverStore';
+import { suggestBranchMatch } from '@/core/matching';
 
 interface BranchMatchingViewProps {
-  state: PersistedSyncState;
+  state: CloudWorkspaceSnapshot;
   onConfirmBranch: (maqamBranchId: string, rgBranchId: string) => void;
   onRemoveBranch: (maqamBranchId: string) => void;
 }

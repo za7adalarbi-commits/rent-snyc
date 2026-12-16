@@ -1,6 +1,7 @@
 import { loadState, saveState, computeDryRun, STATUS_AR, appendLog } from './lib/sync.js';
 import { maskToken, fetchHttpsWithRetry, buildAuthHeaders, inspectPayload } from './lib/api.js';
 import { suggestBranchMatch, suggestCarMatches } from './lib/matching.js';
+import { sendHeartbeatAndPullMappings } from './lib/cloudBridge.js';
 
 let currentState = null;
 
@@ -84,6 +85,13 @@ function renderAll() {
     row.append(time, msg);
     logsEl.appendChild(row);
   }
+
+  // Cloud link hydration (never expose device key in full)
+  const cloud = s.cloudLink || {};
+  document.getElementById('cloudDashboardUrl').value = cloud.dashboardUrl || '';
+  document.getElementById('cloudLinkMeta').textContent = cloud.dashboardUrl
+    ? `الحالة: ${cloud.status === 'linked' ? 'مرتبط بنجاح' : 'محفوظ بانتظار المزامنة'} · المفتاح: ${maskToken(cloud.deviceKey)} · آخر تزامن: ${fmtDate(cloud.lastSyncedAt)}`
+    : 'غير مرتبط بلوحة تحكم Vercel بعد (تعمل الإضافة محلياً بالكامل حتى بدون ربط).';
 
   // Tokens form hydration (NEVER place raw token back into DOM text)
   document.getElementById('maqamBaseUrl').value = s.maqamConnection.baseUrl;
@@ -373,6 +381,36 @@ document.getElementById('topSyncNow').addEventListener('click', async () => {
   const res = await chrome.runtime.sendMessage({ type: 'SYNC_NOW', isDryRun: false });
   currentState = await loadState();
   showAlert(res?.ok ? `تمت المزامنة بنجاح: ${res.summary.updatedCount} تحديث.` : (res?.error || 'تعذرت المزامنة'), !res?.ok);
+  renderAll();
+});
+
+document.getElementById('btnSaveCloudLink').addEventListener('click', async () => {
+  const url = document.getElementById('cloudDashboardUrl').value.trim();
+  const key = document.getElementById('cloudDeviceKey').value.trim();
+  currentState.cloudLink = {
+    ...(currentState.cloudLink || {}),
+    dashboardUrl: url,
+    deviceKey: key || currentState.cloudLink?.deviceKey || '',
+  };
+  document.getElementById('cloudDeviceKey').value = '';
+  const syncRes = await sendHeartbeatAndPullMappings(currentState);
+  if (syncRes.ok) {
+    currentState.cloudLink.status = 'linked';
+    currentState.cloudLink.lastSyncedAt = new Date().toISOString();
+    currentState = appendLog(currentState, 'success', 'تم ربط الإضافة بلوحة تحكم Vercel بنجاح دون إرسال أي توكنات.');
+    showAlert('تم الربط مع لوحة تحكم Vercel ومزامنة المطابقات بنجاح.');
+  } else {
+    currentState.cloudLink.status = 'error';
+    showAlert('تم حفظ الإعدادات لكن تعذر الاتصال بلوحة Vercel: ' + (syncRes.error || ''), true);
+  }
+  await saveState(currentState);
+  renderAll();
+});
+
+document.getElementById('btnUnlinkCloud').addEventListener('click', async () => {
+  currentState.cloudLink = { dashboardUrl: '', deviceKey: '', lastSyncedAt: null, status: 'unlinked', deviceName: '' };
+  await saveState(currentState);
+  showAlert('تم فصل الربط مع لوحة تحكم Vercel.');
   renderAll();
 });
 

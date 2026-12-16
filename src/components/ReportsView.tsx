@@ -1,12 +1,15 @@
+'use client';
+
 import { useMemo, useState } from 'react';
 import { Download, FileSpreadsheet } from 'lucide-react';
-import type { PersistedSyncState, SyncRowStatus } from '../core/types';
-import { STATUS_LABELS_AR } from '../core/syncEngine';
-import { buildReportCsv, buildReportXlsx } from '../core/zipAndExcel';
-import { formatArDateTime } from '../state/useSyncStore';
+import type { SyncRowStatus } from '@/core/types';
+import type { CloudWorkspaceSnapshot } from '@/lib/serverStore';
+import { STATUS_LABELS_AR } from '@/core/syncEngine';
+import { buildReportCsv, buildReportXlsx } from '@/core/zipAndExcel';
+import { formatArDateTime } from '@/core/format';
 
 interface ReportsViewProps {
-  state: PersistedSyncState;
+  state: CloudWorkspaceSnapshot;
 }
 
 export function ReportsView({ state }: ReportsViewProps) {
