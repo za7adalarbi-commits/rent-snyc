@@ -1,0 +1,503 @@
+import { loadState, saveState, computeDryRun, STATUS_AR, appendLog } from './lib/sync.js';
+import { maskToken, fetchHttpsWithRetry, buildAuthHeaders, inspectPayload } from './lib/api.js';
+import { suggestBranchMatch, suggestCarMatches } from './lib/matching.js';
+
+let currentState = null;
+
+function fmtDate(iso) {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleString('ar-SA', { dateStyle: 'short', timeStyle: 'short' });
+  } catch {
+    return iso;
+  }
+}
+
+function showAlert(msg, isError = false) {
+  const el = document.getElementById('globalAlert');
+  el.textContent = msg;
+  el.className = isError ? 'alert alert-error' : 'alert alert-ok';
+}
+
+function switchTab(tabId) {
+  document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabId));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabId}`));
+  const activeBtn = document.querySelector(`.nav-btn[data-tab="${tabId}"]`);
+  if (activeBtn) document.getElementById('pageTitle').textContent = activeBtn.textContent;
+}
+
+document.querySelectorAll('.nav-btn').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+function renderAll() {
+  const s = currentState;
+  if (!s) return;
+
+  const lastRun = s.syncHistory?.[0];
+  const matchedBranches = (s.branchMappings || []).filter((b) => b.confirmed).length;
+  const matchedCars = (s.carMappings || []).filter((c) => c.confirmed).length;
+  const unmatchedBranches = Math.max(0, (s.maqamBranches || []).length - matchedBranches);
+  const unmatchedCars = Math.max(0, (s.maqamCars || []).length - matchedCars);
+
+  const kpis = [
+    ['حالة المزامنة التلقائية', s.autoSyncEnabled ? 'مفعّلة (كل 15 دقيقة)' : 'متوقفة'],
+    ['آخر مزامنة', fmtDate(s.lastSyncAt)],
+    ['المزامنة القادمة', s.autoSyncEnabled ? fmtDate(s.nextSyncAt) : '—'],
+    ['اتصال المقام', s.maqamConnection.status],
+    ['اتصال Rental Gate', s.rgConnection.status],
+    ['السيارات المطابقة', String(matchedCars)],
+    ['الفروع المطابقة', String(matchedBranches)],
+    ['تم تحديثها (آخر دورة)', String(lastRun?.updatedCount ?? 0)],
+    ['لم تتغير (آخر دورة)', String(lastRun?.unchangedCount ?? 0)],
+    ['سيارات غير مطابقة', String(unmatchedCars)],
+    ['فروع غير مطابقة', String(unmatchedBranches)],
+    ['الأخطاء (آخر دورة)', String(lastRun?.errorCount ?? 0)],
+  ];
+
+  const kpiGrid = document.getElementById('kpiGrid');
+  kpiGrid.textContent = '';
+  for (const [label, val] of kpis) {
+    const div = document.createElement('div');
+    div.className = 'kpi-box';
+    const lbl = document.createElement('div');
+    lbl.className = 'kpi-label';
+    lbl.textContent = label;
+    const num = document.createElement('div');
+    num.className = 'kpi-val mono';
+    num.textContent = val;
+    div.append(lbl, num);
+    kpiGrid.appendChild(div);
+  }
+
+  // Logs
+  const logsEl = document.getElementById('logsContainer');
+  logsEl.textContent = '';
+  for (const log of (s.logs || []).slice(0, 20)) {
+    const row = document.createElement('div');
+    row.className = 'log-row';
+    const time = document.createElement('span');
+    time.className = 'mono muted';
+    time.textContent = fmtDate(log.timestamp);
+    const msg = document.createElement('span');
+    msg.textContent = log.message;
+    row.append(time, msg);
+    logsEl.appendChild(row);
+  }
+
+  // Tokens form hydration (NEVER place raw token back into DOM text)
+  document.getElementById('maqamBaseUrl').value = s.maqamConnection.baseUrl;
+  document.getElementById('maqamEndpoint').value = s.maqamConnection.endpointPath;
+  document.getElementById('maqamAuthScheme').value = s.maqamConnection.authScheme;
+  document.getElementById('maqamMasked').textContent = `(المحفوظ: ${maskToken(s.maqamConnection.token)})`;
+  document.getElementById('maqamConnMeta').textContent = `الحالة: ${s.maqamConnection.status} · آخر اتصال ناجح: ${fmtDate(s.maqamConnection.lastSuccessAt)}`;
+
+  document.getElementById('rgBaseUrl').value = s.rgConnection.baseUrl;
+  document.getElementById('rgAuthScheme').value = s.rgConnection.authScheme;
+  document.getElementById('rgReadPath').value = s.rgEndpoints.readInventoryPath;
+  document.getElementById('rgUpdatePath').value = s.rgEndpoints.updateInventoryPath;
+  document.getElementById('rgUpdateMethod').value = s.rgEndpoints.updateMethod;
+  document.getElementById('rgBodyTemplate').value = s.rgEndpoints.updateBodyTemplate;
+  document.getElementById('rgDocsConfirmed').checked = Boolean(s.rgEndpoints.docsConfirmed);
+  document.getElementById('rgMasked').textContent = `(المحفوظ: ${maskToken(s.rgConnection.token)})`;
+  document.getElementById('rgConnMeta').textContent = `الحالة: ${s.rgConnection.status} · آخر اتصال ناجح: ${fmtDate(s.rgConnection.lastSuccessAt)}`;
+
+  renderBranches();
+  renderCars();
+  renderDryRun();
+  renderReports();
+}
+
+function renderBranches() {
+  const wrap = document.getElementById('branchTableWrap');
+  wrap.textContent = '';
+  const mBranches = currentState.maqamBranches || [];
+  if (mBranches.length === 0) {
+    wrap.textContent = 'لم يتم استيراد فروع بعد. اختبر الاتصال بواجهتي API لاستيراد الفروع.';
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'data-table';
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  ['فرع المقام', 'الفرع المقابل في Rental Gate', 'الحالة', 'إجراء'].forEach((h) => {
+    const th = document.createElement('th');
+    th.textContent = h;
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+
+  const tbody = document.createElement('tbody');
+  for (const mb of mBranches) {
+    const existing = (currentState.branchMappings || []).find((m) => m.maqamBranchId === mb.id);
+    const suggestion = suggestBranchMatch(mb.name, currentState.rgBranches || []);
+    const tr = document.createElement('tr');
+
+    const td1 = document.createElement('td');
+    td1.textContent = `${mb.name} (${mb.id})`;
+
+    const td2 = document.createElement('td');
+    const sel = document.createElement('select');
+    const optEmpty = document.createElement('option');
+    optEmpty.value = '';
+    optEmpty.textContent = suggestion ? `اختر فرعاً (مقترح: ${suggestion.name})` : 'اختر فرعاً في Rental Gate';
+    sel.appendChild(optEmpty);
+    for (const rb of currentState.rgBranches || []) {
+      const opt = document.createElement('option');
+      opt.value = rb.id;
+      opt.textContent = `${rb.name} (${rb.id})`;
+      if (existing?.rgBranchId === rb.id) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    td2.appendChild(sel);
+
+    const td3 = document.createElement('td');
+    td3.textContent = existing?.confirmed ? 'مطابقة مؤكدة' : 'غير مطابق';
+
+    const td4 = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-primary';
+    btn.textContent = 'تأكيد المطابقة';
+    btn.addEventListener('click', async () => {
+      if (!sel.value) return showAlert('اختر فرعاً من Rental Gate أولاً.', true);
+      const rgB = (currentState.rgBranches || []).find((r) => r.id === sel.value);
+      const others = (currentState.branchMappings || []).filter((m) => m.maqamBranchId !== mb.id);
+      currentState.branchMappings = [
+        ...others,
+        { maqamBranchId: mb.id, maqamBranchName: mb.name, rgBranchId: rgB.id, rgBranchName: rgB.name, confirmed: true, updatedAt: new Date().toISOString() },
+      ];
+      await saveState(currentState);
+      showAlert(`تم تأكيد مطابقة الفرع: ${mb.name}`);
+      renderAll();
+    });
+    td4.appendChild(btn);
+
+    tr.append(td1, td2, td3, td4);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
+function renderCars() {
+  const wrap = document.getElementById('carTableWrap');
+  wrap.textContent = '';
+  const mCars = currentState.maqamCars || [];
+  if (mCars.length === 0) {
+    wrap.textContent = 'لم يتم استيراد قائمة السيارات بعد.';
+  } else {
+    const table = document.createElement('table');
+    table.className = 'data-table';
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    ['سيارة المقام', 'الموديل والفئة', 'سيارة Rental Gate', 'الحالة', 'إجراء'].forEach((h) => {
+      const th = document.createElement('th');
+      th.textContent = h;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (const mc of mCars) {
+      const existing = (currentState.carMappings || []).find((m) => m.maqamCarId === mc.id);
+      const suggestions = suggestCarMatches(mc, currentState.rgCars || [], currentState.synonyms || []);
+      const tr = document.createElement('tr');
+
+      const td1 = document.createElement('td');
+      td1.textContent = mc.name;
+
+      const td2 = document.createElement('td');
+      td2.textContent = `${mc.modelYear || '—'} · ${mc.category || '—'}`;
+
+      const td3 = document.createElement('td');
+      const sel = document.createElement('select');
+      const opt0 = document.createElement('option');
+      opt0.value = '';
+      opt0.textContent = suggestions[0] ? `مقترح (${suggestions[0].score}%): ${suggestions[0].rgCar.name}` : 'اختر السيارة المقابلة';
+      sel.appendChild(opt0);
+      for (const rc of currentState.rgCars || []) {
+        const opt = document.createElement('option');
+        opt.value = rc.id;
+        opt.textContent = `${rc.name} (${rc.modelYear || '—'})`;
+        if (existing?.rgCarId === rc.id) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      td3.appendChild(sel);
+
+      const td4 = document.createElement('td');
+      td4.textContent = existing?.confirmed ? 'مؤكدة' : 'غير مطابقة (مستبعدة)';
+
+      const td5 = document.createElement('td');
+      const btnConfirm = document.createElement('button');
+      btnConfirm.type = 'button';
+      btnConfirm.className = 'btn btn-primary';
+      btnConfirm.textContent = 'تأكيد';
+      btnConfirm.addEventListener('click', async () => {
+        if (!sel.value) return showAlert('اختر السيارة من Rental Gate أولاً.', true);
+        const rc = (currentState.rgCars || []).find((r) => r.id === sel.value);
+        const others = (currentState.carMappings || []).filter((m) => m.maqamCarId !== mc.id);
+        currentState.carMappings = [
+          ...others,
+          { maqamCarId: mc.id, maqamCarName: mc.name, rgCarId: rc.id, rgCarName: rc.name, confirmed: true, updatedAt: new Date().toISOString() },
+        ];
+        await saveState(currentState);
+        showAlert(`تم تأكيد مطابقة السيارة: ${mc.name}`);
+        renderAll();
+      });
+      td5.appendChild(btnConfirm);
+
+      if (existing) {
+        const btnCancel = document.createElement('button');
+        btnCancel.type = 'button';
+        btnCancel.className = 'btn btn-danger';
+        btnCancel.textContent = 'إلغاء';
+        btnCancel.addEventListener('click', async () => {
+          currentState.carMappings = (currentState.carMappings || []).filter((m) => m.maqamCarId !== mc.id);
+          await saveState(currentState);
+          renderAll();
+        });
+        td5.appendChild(btnCancel);
+      }
+
+      tr.append(td1, td2, td3, td4, td5);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+  }
+
+  // Synonyms list
+  const synWrap = document.getElementById('synonymList');
+  synWrap.textContent = '';
+  for (const syn of currentState.synonyms || []) {
+    const item = document.createElement('div');
+    item.className = 'syn-row';
+    item.textContent = `${syn.canonical}: ${(syn.aliases || []).join(' ، ')}`;
+    synWrap.appendChild(item);
+  }
+}
+
+function renderDryRun() {
+  const wrap = document.getElementById('dryRunWrap');
+  wrap.textContent = '';
+  const plan = computeDryRun(currentState);
+  if (plan.length === 0) {
+    wrap.textContent = 'لا توجد بيانات مخزون للمعاينة بعد.';
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'data-table';
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  ['الفرع', 'السيارة (المقام / RG)', 'الحالي في RG', 'في المقام', 'بعد المزامنة', 'الفرق', 'الحالة'].forEach((h) => {
+    const th = document.createElement('th');
+    th.textContent = h;
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+
+  const tbody = document.createElement('tbody');
+  for (const item of plan) {
+    const tr = document.createElement('tr');
+    [
+      item.branchName,
+      `${item.maqamCarName} / ${item.rgCarName}`,
+      item.currentRgCount ?? '—',
+      item.maqamCount,
+      item.targetCount ?? '—',
+      item.diff ?? '—',
+      STATUS_AR[item.status] || item.status,
+    ].forEach((val) => {
+      const td = document.createElement('td');
+      td.textContent = String(val);
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
+function renderReports() {
+  const wrap = document.getElementById('reportsWrap');
+  wrap.textContent = '';
+  const query = (document.getElementById('reportSearch').value || '').trim().toLowerCase();
+  const rows = (currentState.syncHistory || []).flatMap((h) => h.rows || []);
+  const filtered = rows.filter((r) => !query || `${r.maqamCarName} ${r.rgCarName}`.toLowerCase().includes(query));
+  if (filtered.length === 0) {
+    wrap.textContent = 'لا توجد تقارير مزامنة مسجلة بعد.';
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'data-table';
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  ['الوقت', 'الفرع', 'المقام', 'Rental Gate', 'السابق', 'الجديد', 'الفرق', 'الحالة'].forEach((h) => {
+    const th = document.createElement('th');
+    th.textContent = h;
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  for (const r of filtered.slice(0, 100)) {
+    const tr = document.createElement('tr');
+    [fmtDate(r.timestamp), r.branchName, r.maqamCarName, r.rgCarName, r.previousRgCount ?? '—', r.newMaqamCount ?? '—', r.diff ?? '—', STATUS_AR[r.status] || r.status].forEach((v) => {
+      const td = document.createElement('td');
+      td.textContent = String(v);
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
+// Button bindings
+document.getElementById('topStartAuto').addEventListener('click', async () => {
+  const res = await chrome.runtime.sendMessage({ type: 'START_AUTO_SYNC' });
+  if (res?.ok) { currentState = res.state; showAlert('تم تشغيل المزامنة التلقائية كل 15 دقيقة.'); renderAll(); }
+});
+
+document.getElementById('topStopAuto').addEventListener('click', async () => {
+  const res = await chrome.runtime.sendMessage({ type: 'STOP_AUTO_SYNC' });
+  if (res?.ok) { currentState = res.state; showAlert('تم إيقاف المزامنة التلقائية.'); renderAll(); }
+});
+
+document.getElementById('topSyncNow').addEventListener('click', async () => {
+  showAlert('جارٍ تنفيذ المزامنة...');
+  const res = await chrome.runtime.sendMessage({ type: 'SYNC_NOW', isDryRun: false });
+  currentState = await loadState();
+  showAlert(res?.ok ? `تمت المزامنة بنجاح: ${res.summary.updatedCount} تحديث.` : (res?.error || 'تعذرت المزامنة'), !res?.ok);
+  renderAll();
+});
+
+document.getElementById('btnSaveMaqam').addEventListener('click', async () => {
+  const newToken = document.getElementById('maqamToken').value.trim();
+  currentState.maqamConnection.baseUrl = document.getElementById('maqamBaseUrl').value.trim();
+  currentState.maqamConnection.endpointPath = document.getElementById('maqamEndpoint').value.trim();
+  currentState.maqamConnection.authScheme = document.getElementById('maqamAuthScheme').value;
+  if (newToken) currentState.maqamConnection.token = newToken;
+  document.getElementById('maqamToken').value = '';
+  currentState = appendLog(currentState, 'info', 'تم تحديث إعدادات وتوكن حساب المقام محلياً.');
+  await saveState(currentState);
+  showAlert('تم حفظ إعدادات المقام بنجاح.');
+  renderAll();
+});
+
+document.getElementById('btnTestMaqam').addEventListener('click', async () => {
+  const conn = currentState.maqamConnection;
+  if (!conn.token) return showAlert('أدخل توكن المقام واحفظه أولاً.', true);
+  const url = `${conn.baseUrl.replace(/\/+$/, '')}/${conn.endpointPath.replace(/^\/+/, '')}?page=0&size=50`;
+  const res = await fetchHttpsWithRetry(url, { method: 'GET', headers: buildAuthHeaders(conn) }, 1);
+  if (res.ok) {
+    conn.status = 'connected';
+    conn.lastSuccessAt = new Date().toISOString();
+    conn.lastError = null;
+    const schema = inspectPayload(res.data);
+    const box = document.getElementById('maqamSchemaBox');
+    box.classList.remove('hidden');
+    box.textContent = `تم اكتشاف مسار البيانات: ${schema.itemsPath || 'غير محدد'} · عدد العناصر في الصفحة: ${schema.count} · الحقول المكتشفة: ${schema.sampleKeys.join(', ')}`;
+    showAlert('تم الاتصال بنظام المقام بنجاح وفحص الحقول الفعلية.');
+  } else {
+    conn.status = res.authExpired ? 'expired' : 'error';
+    conn.lastError = res.error;
+    showAlert(res.error || 'فشل الاتصال بالمقام.', true);
+  }
+  await saveState(currentState);
+  renderAll();
+});
+
+document.getElementById('btnDeleteMaqam').addEventListener('click', async () => {
+  currentState.maqamConnection.token = '';
+  currentState.maqamConnection.status = 'unconfigured';
+  await saveState(currentState);
+  showAlert('تم حذف توكن المقام.');
+  renderAll();
+});
+
+document.getElementById('btnSaveRg').addEventListener('click', async () => {
+  const newToken = document.getElementById('rgToken').value.trim();
+  currentState.rgConnection.baseUrl = document.getElementById('rgBaseUrl').value.trim();
+  currentState.rgConnection.authScheme = document.getElementById('rgAuthScheme').value;
+  if (newToken) currentState.rgConnection.token = newToken;
+  currentState.rgEndpoints.readInventoryPath = document.getElementById('rgReadPath').value.trim();
+  currentState.rgEndpoints.updateInventoryPath = document.getElementById('rgUpdatePath').value.trim();
+  currentState.rgEndpoints.updateMethod = document.getElementById('rgUpdateMethod').value;
+  currentState.rgEndpoints.updateBodyTemplate = document.getElementById('rgBodyTemplate').value.trim();
+  currentState.rgEndpoints.docsConfirmed = document.getElementById('rgDocsConfirmed').checked;
+  document.getElementById('rgToken').value = '';
+  currentState = appendLog(currentState, 'info', 'تم تحديث إعدادات وتوكن حساب Rental Gate محلياً.');
+  await saveState(currentState);
+  showAlert('تم حفظ إعدادات Rental Gate بنجاح.');
+  renderAll();
+});
+
+document.getElementById('btnTestRg').addEventListener('click', async () => {
+  const conn = currentState.rgConnection;
+  if (!conn.token) return showAlert('أدخل توكن Rental Gate واحفظه أولاً.', true);
+  if (!currentState.rgEndpoints.readInventoryPath) {
+    return showAlert('يرجى إدخال مسار قراءة المخزون من توثيق Rental Gate الرسمي أولاً.', true);
+  }
+  const url = `${conn.baseUrl.replace(/\/+$/, '')}/${currentState.rgEndpoints.readInventoryPath.replace(/^\/+/, '')}`;
+  const res = await fetchHttpsWithRetry(url, { method: 'GET', headers: buildAuthHeaders(conn) }, 1);
+  if (res.ok) {
+    conn.status = 'connected';
+    conn.lastSuccessAt = new Date().toISOString();
+    conn.lastError = null;
+    showAlert('تم الاتصال بنظام Rental Gate بنجاح.');
+  } else {
+    conn.status = res.authExpired ? 'expired' : 'error';
+    conn.lastError = res.error;
+    showAlert(res.error || 'فشل الاتصال بـ Rental Gate.', true);
+  }
+  await saveState(currentState);
+  renderAll();
+});
+
+document.getElementById('btnDeleteRg').addEventListener('click', async () => {
+  currentState.rgConnection.token = '';
+  currentState.rgConnection.status = 'unconfigured';
+  await saveState(currentState);
+  showAlert('تم حذف توكن Rental Gate.');
+  renderAll();
+});
+
+document.getElementById('synonymForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const canonical = document.getElementById('synCanonical').value.trim();
+  const aliases = document.getElementById('synAliases').value.split(/[,،]/).map((s) => s.trim()).filter(Boolean);
+  if (!canonical || aliases.length === 0) return;
+  currentState.synonyms = [...(currentState.synonyms || []), { id: 'syn-' + Date.now(), canonical, aliases }];
+  document.getElementById('synCanonical').value = '';
+  document.getElementById('synAliases').value = '';
+  await saveState(currentState);
+  showAlert('تمت إضافة المرادف إلى القاموس.');
+  renderAll();
+});
+
+document.getElementById('btnRefreshDryRun').addEventListener('click', () => renderDryRun());
+document.getElementById('reportSearch').addEventListener('input', () => renderReports());
+
+document.getElementById('btnExportCsv').addEventListener('click', () => {
+  const rows = (currentState.syncHistory || []).flatMap((h) => h.rows || []);
+  const headers = ['الوقت', 'الفرع', 'المقام', 'Rental Gate', 'السابق', 'الجديد', 'الفرق', 'الحالة'];
+  const csvLines = [headers.join(',')];
+  for (const r of rows) {
+    csvLines.push([r.timestamp, r.branchName, r.maqamCarName, r.rgCarName, r.previousRgCount ?? '', r.newMaqamCount ?? '', r.diff ?? '', STATUS_AR[r.status] || r.status].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','));
+  }
+  const blob = new Blob(['\uFEFF' + csvLines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `maqam-rg-report-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+});
+
+(async () => {
+  currentState = await loadState();
+  renderAll();
+})();

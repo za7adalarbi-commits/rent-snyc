@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>لوحة التحكم — مزامنة المقام مع Rental Gate</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="dash-body">
+    <div class="dash-shell">
+      <aside class="dash-sidebar">
+        <div class="brand-block">
+          <div class="brand-title">مزامنة المقام مع Rental Gate</div>
+          <div class="brand-sub">إضافة Google Chrome (Manifest V3)</div>
+        </div>
+        <nav class="dash-nav" aria-label="التنقل الرئيسي">
+          <button type="button" class="nav-btn active" data-tab="overview">لوحة التحكم</button>
+          <button type="button" class="nav-btn" data-tab="tokens">إعداد التوكنات وAPI</button>
+          <button type="button" class="nav-btn" data-tab="branches">مطابقة الفروع</button>
+          <button type="button" class="nav-btn" data-tab="cars">إدارة أسماء ومطابقة السيارات</button>
+          <button type="button" class="nav-btn" data-tab="dryrun">وضع المعاينة (Dry Run)</button>
+          <button type="button" class="nav-btn" data-tab="reports">التقارير والسجل</button>
+        </nav>
+      </aside>
+
+      <main class="dash-main">
+        <header class="dash-topbar">
+          <h1 id="pageTitle">لوحة التحكم</h1>
+          <div class="topbar-actions">
+            <button type="button" id="topStartAuto" class="btn btn-primary">تشغيل المزامنة التلقائية</button>
+            <button type="button" id="topStopAuto" class="btn btn-secondary">إيقاف المزامنة التلقائية</button>
+            <button type="button" id="topSyncNow" class="btn btn-dark">مزامنة الآن</button>
+          </div>
+        </header>
+
+        <div id="globalAlert" class="alert hidden" role="status" aria-live="polite"></div>
+
+        <!-- Tab 1: Overview -->
+        <section id="tab-overview" class="tab-panel active">
+          <div class="kpi-grid" id="kpiGrid"></div>
+          <div class="card">
+            <h2>سجل العمليات الأخير</h2>
+            <div id="logsContainer" class="logs-list"></div>
+          </div>
+        </section>
+
+        <!-- Tab 2: Tokens & API Discovery -->
+        <section id="tab-tokens" class="tab-panel">
+          <div class="security-banner">
+            <strong>ملاحظة أمان التخزين المحلي:</strong> يتم حفظ التوكنات داخل <code>chrome.storage.local</code> على جهازك فقط ولا تُرسل لأي طرف ثالث. يُرجى العلم أن التخزين المحلي في متصفح Chrome ليس مشفراً افتراضياً؛ لذا لا تشارك جهازك ولا تعرّض التوكن للعامة.
+          </div>
+
+          <div class="two-col">
+            <div class="card">
+              <h2>حساب نظام المقام (المصدر)</h2>
+              <label class="field">
+                <span>رابط API الأساسي</span>
+                <input id="maqamBaseUrl" type="url" dir="ltr" value="https://elmakam.net/api/" />
+              </label>
+              <label class="field">
+                <span>مسار قراءة المخزون المتاح</span>
+                <input id="maqamEndpoint" type="text" dir="ltr" value="cars/admin-filter/availability-count" />
+              </label>
+              <label class="field">
+                <span>طريقة المصادقة</span>
+                <select id="maqamAuthScheme">
+                  <option value="bearer">Authorization: Bearer &lt;token&gt;</option>
+                  <option value="token">Authorization: Token &lt;token&gt;</option>
+                  <option value="x-api-key">X-API-Key: &lt;token&gt;</option>
+                  <option value="custom">ترويسة مخصصة (Custom Header)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>توكن حساب المقام <small id="maqamMasked" class="mono"></small></span>
+                <input id="maqamToken" type="password" dir="ltr" placeholder="أدخل التوكن الجديد لحفظه أو استبداله" autocomplete="off" />
+              </label>
+              <div class="btn-row">
+                <button type="button" id="btnSaveMaqam" class="btn btn-primary">حفظ التوكن</button>
+                <button type="button" id="btnTestMaqam" class="btn btn-dark">اختبار الاتصال وفحص الحقول</button>
+                <button type="button" id="btnDeleteMaqam" class="btn btn-danger">حذف التوكن</button>
+              </div>
+              <div id="maqamConnMeta" class="conn-meta"></div>
+              <div id="maqamSchemaBox" class="schema-box hidden"></div>
+            </div>
+
+            <div class="card">
+              <h2>حساب Rental Gate (النظام المستهدف)</h2>
+              <label class="field">
+                <span>رابط API الأساسي</span>
+                <input id="rgBaseUrl" type="url" dir="ltr" value="https://api.rentalgate.net/api/" />
+              </label>
+              <label class="field">
+                <span>مسار قراءة المخزون (من توثيق Rental Gate الرسمي)</span>
+                <input id="rgReadPath" type="text" dir="ltr" placeholder="مثال: inventory/cars (أدخله من التوثيق)" />
+              </label>
+              <label class="field">
+                <span>مسار تعديل المخزون (مطلوب قبل التحديث الفعلي)</span>
+                <input id="rgUpdatePath" type="text" dir="ltr" placeholder="مثال: inventory/cars/{{carId}}" />
+              </label>
+              <label class="field">
+                <span>طريقة HTTP للتحديث</span>
+                <select id="rgUpdateMethod">
+                  <option value="PUT">PUT</option>
+                  <option value="PATCH">PATCH</option>
+                  <option value="POST">POST</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>طريقة المصادقة</span>
+                <select id="rgAuthScheme">
+                  <option value="bearer">Authorization: Bearer &lt;token&gt;</option>
+                  <option value="token">Authorization: Token &lt;token&gt;</option>
+                  <option value="x-api-key">X-API-Key: &lt;token&gt;</option>
+                  <option value="custom">ترويسة مخصصة (Custom Header)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>توكن حساب Rental Gate <small id="rgMasked" class="mono"></small></span>
+                <input id="rgToken" type="password" dir="ltr" placeholder="أدخل التوكن الجديد لحفظه أو استبداله" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>قالب جسم طلب التحديث (JSON)</span>
+                <textarea id="rgBodyTemplate" dir="ltr" rows="3">{"branchId":"{{branchId}}","carId":"{{carId}}","quantity":{{quantity}}}</textarea>
+              </label>
+              <label class="checkbox-row">
+                <input id="rgDocsConfirmed" type="checkbox" />
+                <span>أؤكد أن روابط وحقول Rental Gate أعلاه مطابقة تماماً لتوثيق API الرسمي</span>
+              </label>
+              <div class="btn-row">
+                <button type="button" id="btnSaveRg" class="btn btn-primary">حفظ الإعدادات والتوكن</button>
+                <button type="button" id="btnTestRg" class="btn btn-dark">اختبار الاتصال</button>
+                <button type="button" id="btnDeleteRg" class="btn btn-danger">حذف التوكن</button>
+              </div>
+              <div id="rgConnMeta" class="conn-meta"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: Branch Matching -->
+        <section id="tab-branches" class="tab-panel">
+          <div class="card">
+            <h2>مطابقة الفروع بين المقام وRental Gate</h2>
+            <p class="muted">لا يُسمح بتحديث مخزون أي فرع قبل تأكيد مطابقته يدوياً هنا.</p>
+            <div id="branchTableWrap"></div>
+          </div>
+        </section>
+
+        <!-- Tab 4: Car Name & Synonym Matching -->
+        <section id="tab-cars" class="tab-panel">
+          <div class="card">
+            <h2>إدارة أسماء ومطابقة السيارات</h2>
+            <p class="muted">المطابقات تحفظ داخل الإضافة فقط ولا تعدّل أسماء السيارات في أي من النظامين. أي سيارة غير مؤكدة تُستبعد من التحديث تلقائياً.</p>
+            <div id="carTableWrap"></div>
+          </div>
+          <div class="card">
+            <h3>قاموس المرادفات (عربي / إنجليزي)</h3>
+            <form id="synonymForm" class="inline-form">
+              <input id="synCanonical" type="text" placeholder="الاسم المرجعي (مثل: camry)" required />
+              <input id="synAliases" type="text" placeholder="المرادفات مفصولة بفاصلة (مثل: كامري, كامرى, camry)" required />
+              <button type="submit" class="btn btn-primary">إضافة مرادف</button>
+            </form>
+            <div id="synonymList" class="syn-list"></div>
+          </div>
+        </section>
+
+        <!-- Tab 5: Dry Run -->
+        <section id="tab-dryrun" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>وضع المعاينة — Dry Run</h2>
+                <p class="muted">يعرض التغييرات المتوقعة دون إرسال أي طلب تعديل. يجب نجاح اختبار سيارة واحدة قبل التحديث الجماعي.</p>
+              </div>
+              <button type="button" id="btnRefreshDryRun" class="btn btn-primary">تحديث المعاينة</button>
+            </div>
+            <div id="dryRunWrap"></div>
+          </div>
+        </section>
+
+        <!-- Tab 6: Reports -->
+        <section id="tab-reports" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <h2>التقارير والسجل التاريخي</h2>
+              <div class="btn-row">
+                <input id="reportSearch" type="search" placeholder="ابحث باسم السيارة..." />
+                <button type="button" id="btnExportCsv" class="btn btn-primary">تصدير CSV</button>
+              </div>
+            </div>
+            <div id="reportsWrap"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="dashboard.js"></script>
+  </body>
+</html>

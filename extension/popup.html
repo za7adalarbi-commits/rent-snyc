@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>مزامنة المقام مع Rental Gate</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="popup-body">
+    <header class="popup-header">
+      <h1>مزامنة المقام مع Rental Gate</h1>
+      <span id="autoStatus" class="status-text">متوقفة</span>
+    </header>
+
+    <section class="popup-card">
+      <div class="meta-row">
+        <span>اتصال المقام</span>
+        <strong id="maqamStatus">غير مُعد</strong>
+      </div>
+      <div class="meta-row">
+        <span>اتصال Rental Gate</span>
+        <strong id="rgStatus">غير مُعد</strong>
+      </div>
+      <div class="meta-row">
+        <span>آخر مزامنة</span>
+        <strong id="lastSync" class="mono">—</strong>
+      </div>
+      <div class="meta-row">
+        <span>المزامنة القادمة</span>
+        <strong id="nextSync" class="mono">—</strong>
+      </div>
+    </section>
+
+    <section class="popup-actions">
+      <button id="btnStart" class="btn btn-primary" type="button">تشغيل المزامنة التلقائية</button>
+      <button id="btnStop" class="btn btn-secondary" type="button">إيقاف المزامنة التلقائية</button>
+      <button id="btnSyncNow" class="btn btn-dark" type="button">مزامنة الآن</button>
+    </section>
+
+    <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
+
+    <footer class="popup-footer">
+      <button id="btnOpenDashboard" class="btn-link" type="button">فتح لوحة التحكم الكاملة والإعدادات</button>
+    </footer>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

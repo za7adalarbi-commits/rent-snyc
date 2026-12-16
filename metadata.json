@@ -1,0 +1,6 @@
+{
+  "name": "Maqam – Rental Gate Inventory Sync",
+  "description": "إضافة Google Chrome (Manifest V3) ولوحة تحكم عربية لمزامنة مخزون السيارات بين نظام المقام ونظام Rental Gate بدقة وأمان.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
