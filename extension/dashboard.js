@@ -1,5 +1,6 @@
 import { loadState, saveState, computeDryRun, STATUS_AR, appendLog } from './lib/sync.js';
-import { maskToken, fetchHttpsWithRetry, buildAuthHeaders, inspectPayload } from './lib/api.js';
+import { maskToken, testMaqamConnection, testRentalGateConnection } from './lib/api.js';
+import { buildValidatedApiUrl } from './lib/urlBuilder.js';
 import { suggestBranchMatch, suggestCarMatches } from './lib/matching.js';
 import { sendHeartbeatAndPullMappings } from './lib/cloudBridge.js';
 
@@ -99,6 +100,15 @@ function renderAll() {
   document.getElementById('maqamAuthScheme').value = s.maqamConnection.authScheme;
   document.getElementById('maqamMasked').textContent = `(المحفوظ: ${maskToken(s.maqamConnection.token)})`;
   document.getElementById('maqamConnMeta').textContent = `الحالة: ${s.maqamConnection.status} · آخر اتصال ناجح: ${fmtDate(s.maqamConnection.lastSuccessAt)}`;
+  const maqamPreview = buildValidatedApiUrl({
+    service: 'maqam',
+    baseUrl: s.maqamConnection.baseUrl,
+    endpointPath: s.maqamConnection.endpointPath,
+    queryParams: { page: 0, size: 50 },
+  });
+  document.getElementById('maqamUrlPreview').textContent = maqamPreview.ok
+    ? `URL: ${maqamPreview.url}`
+    : `تنبيه مسار: ${maqamPreview.error}`;
 
   document.getElementById('rgBaseUrl').value = s.rgConnection.baseUrl;
   document.getElementById('rgAuthScheme').value = s.rgConnection.authScheme;
@@ -109,6 +119,18 @@ function renderAll() {
   document.getElementById('rgDocsConfirmed').checked = Boolean(s.rgEndpoints.docsConfirmed);
   document.getElementById('rgMasked').textContent = `(المحفوظ: ${maskToken(s.rgConnection.token)})`;
   document.getElementById('rgConnMeta').textContent = `الحالة: ${s.rgConnection.status} · آخر اتصال ناجح: ${fmtDate(s.rgConnection.lastSuccessAt)}`;
+  const rgPreview = s.rgEndpoints.readInventoryPath
+    ? buildValidatedApiUrl({
+        service: 'rentalgate',
+        baseUrl: s.rgConnection.baseUrl,
+        endpointPath: s.rgEndpoints.readInventoryPath,
+      })
+    : null;
+  document.getElementById('rgUrlPreview').textContent = !rgPreview
+    ? 'أدخل مسار قراءة المخزون الفعلي من Network أو التوثيق للتحقق من الرابط.'
+    : rgPreview.ok
+      ? `URL: ${rgPreview.url}`
+      : `تنبيه مسار: ${rgPreview.error}`;
 
   renderBranches();
   renderCars();
@@ -416,34 +438,45 @@ document.getElementById('btnUnlinkCloud').addEventListener('click', async () => 
 
 document.getElementById('btnSaveMaqam').addEventListener('click', async () => {
   const newToken = document.getElementById('maqamToken').value.trim();
-  currentState.maqamConnection.baseUrl = document.getElementById('maqamBaseUrl').value.trim();
-  currentState.maqamConnection.endpointPath = document.getElementById('maqamEndpoint').value.trim();
+  const baseUrl = document.getElementById('maqamBaseUrl').value.trim();
+  const endpointPath = document.getElementById('maqamEndpoint').value.trim();
+  const check = buildValidatedApiUrl({
+    service: 'maqam',
+    baseUrl,
+    endpointPath,
+    queryParams: { page: 0, size: 50 },
+  });
+  if (!check.ok) {
+    return showAlert(`تعذر حفظ إعدادات المقام: ${check.error}`, true);
+  }
+  currentState.maqamConnection.baseUrl = check.normalizedBaseUrl;
+  currentState.maqamConnection.endpointPath = endpointPath;
   currentState.maqamConnection.authScheme = document.getElementById('maqamAuthScheme').value;
   if (newToken) currentState.maqamConnection.token = newToken;
   document.getElementById('maqamToken').value = '';
-  currentState = appendLog(currentState, 'info', 'تم تحديث إعدادات وتوكن حساب المقام محلياً.');
+  currentState = appendLog(currentState, 'info', 'تم التحقق من مسار المقام وحفظ الإعدادات والتوكن محلياً.');
   await saveState(currentState);
-  showAlert('تم حفظ إعدادات المقام بنجاح.');
+  showAlert('تم التحقق من الرابط وحفظ إعدادات المقام بنجاح.');
   renderAll();
 });
 
 document.getElementById('btnTestMaqam').addEventListener('click', async () => {
   const conn = currentState.maqamConnection;
-  if (!conn.token) return showAlert('أدخل توكن المقام واحفظه أولاً.', true);
-  const url = `${conn.baseUrl.replace(/\/+$/, '')}/${conn.endpointPath.replace(/^\/+/, '')}?page=0&size=50`;
-  const res = await fetchHttpsWithRetry(url, { method: 'GET', headers: buildAuthHeaders(conn) }, 1);
+  const res = await testMaqamConnection(conn);
   if (res.ok) {
     conn.status = 'connected';
     conn.lastSuccessAt = new Date().toISOString();
     conn.lastError = null;
-    const schema = inspectPayload(res.data);
+    const schema = res.schema;
     const box = document.getElementById('maqamSchemaBox');
     box.classList.remove('hidden');
-    box.textContent = `تم اكتشاف مسار البيانات: ${schema.itemsPath || 'غير محدد'} · عدد العناصر في الصفحة: ${schema.count} · الحقول المكتشفة: ${schema.sampleKeys.join(', ')}`;
+    box.textContent = `تم الاتصال عبر ${res.validatedUrl} · مسار البيانات: ${schema?.itemsPath || 'غير محدد'} · العناصر: ${schema?.count ?? 0} · الحقول: ${(schema?.sampleKeys || []).join(', ')}`;
+    currentState = appendLog(currentState, 'success', `نجح اختبار الاتصال المستقل بالمقام (GET ${res.endpoint}).`);
     showAlert('تم الاتصال بنظام المقام بنجاح وفحص الحقول الفعلية.');
   } else {
     conn.status = res.authExpired ? 'expired' : 'error';
     conn.lastError = res.error;
+    currentState = appendLog(currentState, 'error', res.error || 'فشل الاتصال بالمقام.');
     showAlert(res.error || 'فشل الاتصال بالمقام.', true);
   }
   await saveState(currentState);
@@ -460,37 +493,56 @@ document.getElementById('btnDeleteMaqam').addEventListener('click', async () => 
 
 document.getElementById('btnSaveRg').addEventListener('click', async () => {
   const newToken = document.getElementById('rgToken').value.trim();
-  currentState.rgConnection.baseUrl = document.getElementById('rgBaseUrl').value.trim();
+  const baseUrl = document.getElementById('rgBaseUrl').value.trim();
+  const readPath = document.getElementById('rgReadPath').value.trim();
+  const updatePath = document.getElementById('rgUpdatePath').value.trim();
+
+  if (readPath) {
+    const readCheck = buildValidatedApiUrl({ service: 'rentalgate', baseUrl, endpointPath: readPath });
+    if (!readCheck.ok) {
+      return showAlert(`خطأ في مسار قراءة Rental Gate: ${readCheck.error}`, true);
+    }
+  }
+  if (updatePath) {
+    const updCheck = buildValidatedApiUrl({
+      service: 'rentalgate',
+      baseUrl,
+      endpointPath: updatePath,
+      pathParams: { branchId: 'sample-branch', carId: 'sample-car' },
+    });
+    if (!updCheck.ok) {
+      return showAlert(`خطأ في مسار تعديل Rental Gate: ${updCheck.error}`, true);
+    }
+  }
+
+  currentState.rgConnection.baseUrl = baseUrl;
   currentState.rgConnection.authScheme = document.getElementById('rgAuthScheme').value;
   if (newToken) currentState.rgConnection.token = newToken;
-  currentState.rgEndpoints.readInventoryPath = document.getElementById('rgReadPath').value.trim();
-  currentState.rgEndpoints.updateInventoryPath = document.getElementById('rgUpdatePath').value.trim();
+  currentState.rgEndpoints.readInventoryPath = readPath;
+  currentState.rgEndpoints.updateInventoryPath = updatePath;
   currentState.rgEndpoints.updateMethod = document.getElementById('rgUpdateMethod').value;
   currentState.rgEndpoints.updateBodyTemplate = document.getElementById('rgBodyTemplate').value.trim();
   currentState.rgEndpoints.docsConfirmed = document.getElementById('rgDocsConfirmed').checked;
   document.getElementById('rgToken').value = '';
-  currentState = appendLog(currentState, 'info', 'تم تحديث إعدادات وتوكن حساب Rental Gate محلياً.');
+  currentState = appendLog(currentState, 'info', 'تم التحقق من مسارات Rental Gate وحفظ الإعدادات محلياً.');
   await saveState(currentState);
-  showAlert('تم حفظ إعدادات Rental Gate بنجاح.');
+  showAlert('تم التحقق من الروابط وحفظ إعدادات Rental Gate بنجاح.');
   renderAll();
 });
 
 document.getElementById('btnTestRg').addEventListener('click', async () => {
   const conn = currentState.rgConnection;
-  if (!conn.token) return showAlert('أدخل توكن Rental Gate واحفظه أولاً.', true);
-  if (!currentState.rgEndpoints.readInventoryPath) {
-    return showAlert('يرجى إدخال مسار قراءة المخزون من توثيق Rental Gate الرسمي أولاً.', true);
-  }
-  const url = `${conn.baseUrl.replace(/\/+$/, '')}/${currentState.rgEndpoints.readInventoryPath.replace(/^\/+/, '')}`;
-  const res = await fetchHttpsWithRetry(url, { method: 'GET', headers: buildAuthHeaders(conn) }, 1);
+  const res = await testRentalGateConnection(conn, currentState.rgEndpoints);
   if (res.ok) {
     conn.status = 'connected';
     conn.lastSuccessAt = new Date().toISOString();
     conn.lastError = null;
-    showAlert('تم الاتصال بنظام Rental Gate بنجاح.');
+    currentState = appendLog(currentState, 'success', `نجح اختبار الاتصال المستقل بـ Rental Gate (${res.method} ${res.endpoint}).`);
+    showAlert(`تم الاتصال بنظام Rental Gate بنجاح (${res.validatedUrl}).`);
   } else {
     conn.status = res.authExpired ? 'expired' : 'error';
     conn.lastError = res.error;
+    currentState = appendLog(currentState, 'error', res.error || 'فشل الاتصال بـ Rental Gate.');
     showAlert(res.error || 'فشل الاتصال بـ Rental Gate.', true);
   }
   await saveState(currentState);

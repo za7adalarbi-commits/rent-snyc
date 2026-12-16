@@ -18,7 +18,7 @@ import { BranchMatchingView } from './BranchMatchingView';
 import { CarMatchingView } from './CarMatchingView';
 import { DryRunView } from './DryRunView';
 import { ReportsView } from './ReportsView';
-import { AccountSettingsView } from './AccountSettingsView';
+import { AccountSettingsView, type PlatformTestOutcome } from './AccountSettingsView';
 import { TestsAndExtensionView } from './TestsAndExtensionView';
 
 const TAB_TITLES: Record<NavTab, string> = {
@@ -453,9 +453,52 @@ export function VercelDashboardApp() {
   const handleSaveSettings = useCallback(
     async (updates: Partial<CloudUserSettings>) => {
       await persistMappings({ settings: updates });
-      showToast('success', 'تم حفظ إعدادات الحساب ومسارات API بنجاح.');
+      showToast('success', 'تم التحقق من صحة الروابط وحفظ إعدادات المنصتين بنجاح.');
     },
     [persistMappings, showToast]
+  );
+
+  // Independent Per-Platform Connection & URL Validation Test (Zero Tokens, Zero Inventory Mutation)
+  const handleTestConnection = useCallback(
+    async (params: {
+      service: 'maqam' | 'rentalgate';
+      baseUrl: string;
+      endpointPath: string;
+      method?: string;
+    }): Promise<PlatformTestOutcome> => {
+      if (!sessionToken) {
+        return {
+          ok: false,
+          service: params.service,
+          method: params.method || 'GET',
+          endpoint: params.endpointPath || '/',
+          status: 401,
+          error: 'يجب تسجيل الدخول أولاً.',
+        };
+      }
+      try {
+        const res = await fetch('/api/connection-test', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify(params),
+        });
+        const json = (await res.json()) as PlatformTestOutcome;
+        return json;
+      } catch {
+        return {
+          ok: false,
+          service: params.service,
+          method: params.method || 'GET',
+          endpoint: params.endpointPath || '/',
+          status: 0,
+          error: 'تعذر التواصل مع خدمة الفحص. لم يتم تعديل أي مخزون.',
+        };
+      }
+    },
+    [sessionToken]
   );
 
   // 12-Point Pre-Flight Verification Suite
@@ -743,6 +786,7 @@ export function VercelDashboardApp() {
               storageMode={workspace.storageMode}
               settings={workspace.settings}
               onSaveSettings={handleSaveSettings}
+              onTestConnection={handleTestConnection}
               onSignOut={handleSignOut}
             />
           )}

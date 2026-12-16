@@ -72,14 +72,16 @@
           <div class="two-col">
             <div class="card">
               <h2>حساب نظام المقام (المصدر)</h2>
+              <div class="muted" style="font-size:12px;margin-bottom:8px;">لوحة الإدارة: <span class="mono" dir="ltr">https://admin.almaqamrc.com.sa/cars</span></div>
               <label class="field">
-                <span>رابط API الأساسي</span>
+                <span>رابط API الأساسي (المقام فقط)</span>
                 <input id="maqamBaseUrl" type="url" dir="ltr" value="https://elmakam.net/api/" />
               </label>
               <label class="field">
                 <span>مسار قراءة المخزون المتاح</span>
                 <input id="maqamEndpoint" type="text" dir="ltr" value="cars/admin-filter/availability-count" />
               </label>
+              <div id="maqamUrlPreview" class="conn-meta mono" dir="ltr"></div>
               <label class="field">
                 <span>طريقة المصادقة</span>
                 <select id="maqamAuthScheme">
@@ -94,8 +96,8 @@
                 <input id="maqamToken" type="password" dir="ltr" placeholder="أدخل التوكن الجديد لحفظه أو استبداله" autocomplete="off" />
               </label>
               <div class="btn-row">
-                <button type="button" id="btnSaveMaqam" class="btn btn-primary">حفظ التوكن</button>
-                <button type="button" id="btnTestMaqam" class="btn btn-dark">اختبار الاتصال وفحص الحقول</button>
+                <button type="button" id="btnSaveMaqam" class="btn btn-primary">حفظ الإعدادات والتوكن</button>
+                <button type="button" id="btnTestMaqam" class="btn btn-dark">اختبار اتصال المقام وفحص الحقول</button>
                 <button type="button" id="btnDeleteMaqam" class="btn btn-danger">حذف التوكن</button>
               </div>
               <div id="maqamConnMeta" class="conn-meta"></div>
@@ -103,19 +105,21 @@
             </div>
 
             <div class="card">
-              <h2>حساب Rental Gate (النظام المستهدف)</h2>
+              <h2>حساب Rental Gate (النظام المستهدف — منفصل)</h2>
+              <div class="muted" style="font-size:12px;margin-bottom:8px;">بوابة المزوّد: <span class="mono" dir="ltr">https://vendor.rentalgate.net/</span></div>
               <label class="field">
-                <span>رابط API الأساسي</span>
+                <span>رابط API الأساسي (Rental Gate فقط)</span>
                 <input id="rgBaseUrl" type="url" dir="ltr" value="https://api.rentalgate.net/api/" />
               </label>
               <label class="field">
-                <span>مسار قراءة المخزون (من توثيق Rental Gate الرسمي)</span>
-                <input id="rgReadPath" type="text" dir="ltr" placeholder="مثال: inventory/cars (أدخله من التوثيق)" />
+                <span>مسار قراءة المخزون (من طلبات Network الفعلية أو التوثيق الرسمي)</span>
+                <input id="rgReadPath" type="text" dir="ltr" placeholder="أدخله من Network / التوثيق بدون تكرار /api" />
               </label>
               <label class="field">
                 <span>مسار تعديل المخزون (مطلوب قبل التحديث الفعلي)</span>
-                <input id="rgUpdatePath" type="text" dir="ltr" placeholder="مثال: inventory/cars/{{carId}}" />
+                <input id="rgUpdatePath" type="text" dir="ltr" placeholder="أدخله من Network / التوثيق (مثال: cars/{{carId}})" />
               </label>
+              <div id="rgUrlPreview" class="conn-meta mono" dir="ltr"></div>
               <label class="field">
                 <span>طريقة HTTP للتحديث</span>
                 <select id="rgUpdateMethod">
@@ -143,11 +147,11 @@
               </label>
               <label class="checkbox-row">
                 <input id="rgDocsConfirmed" type="checkbox" />
-                <span>أؤكد أن روابط وحقول Rental Gate أعلاه مطابقة تماماً لتوثيق API الرسمي</span>
+                <span>أؤكد أن روابط وحقول Rental Gate أعلاه مأخوذة فعلياً من Network أو توثيق API الرسمي</span>
               </label>
               <div class="btn-row">
                 <button type="button" id="btnSaveRg" class="btn btn-primary">حفظ الإعدادات والتوكن</button>
-                <button type="button" id="btnTestRg" class="btn btn-dark">اختبار الاتصال</button>
+                <button type="button" id="btnTestRg" class="btn btn-dark">اختبار اتصال Rental Gate</button>
                 <button type="button" id="btnDeleteRg" class="btn btn-danger">حذف التوكن</button>
               </div>
               <div id="rgConnMeta" class="conn-meta"></div>

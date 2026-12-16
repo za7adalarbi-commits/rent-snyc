@@ -23,11 +23,37 @@ import {
 } from '../core/seedData';
 import { DEFAULT_SYNONYMS } from '../core/matching';
 import { sanitizeMessage } from '../core/syncEngine';
+import { PLATFORM_PROFILES, buildValidatedApiUrl } from '../core/urlBuilder';
 import {
   createSupabaseServiceClient,
   createSupabaseUserClient,
   getSupabaseConfig,
 } from './supabase';
+
+function resolveDefaultBaseUrl(envVal: string | undefined, fallback: string): string {
+  const clean = (envVal || '').trim();
+  if (!clean || clean.toLowerCase() === 'undefined' || clean.toLowerCase() === 'null') {
+    return fallback;
+  }
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol === 'https:') {
+      return parsed.pathname.endsWith('/') ? parsed.toString() : `${parsed.toString()}/`;
+    }
+  } catch {
+    // Fall back safely
+  }
+  return fallback;
+}
+
+const DEFAULT_MAQAM_BASE_URL = resolveDefaultBaseUrl(
+  process.env.NEXT_PUBLIC_MAQAM_API_BASE_URL,
+  PLATFORM_PROFILES.maqam.defaultBaseUrl
+);
+const DEFAULT_RG_BASE_URL = resolveDefaultBaseUrl(
+  process.env.NEXT_PUBLIC_RENTALGATE_API_BASE_URL,
+  PLATFORM_PROFILES.rentalgate.defaultBaseUrl
+);
 
 export interface AccountUser {
   id: string;
@@ -83,7 +109,7 @@ export interface CloudWorkspaceSnapshot {
   logs: OperationLogEntry[];
 }
 
-// Strict Security Guard: NEVER accept Maqam or Rental Gate API tokens on Vercel/Supabase!
+// Strict Security Guard: NEVER accept Maqam/Rental Gate API tokens or cookies on Vercel/Supabase!
 const FORBIDDEN_TOKEN_KEYS = new Set([
   'maqamtoken',
   'rgtoken',
@@ -93,6 +119,10 @@ const FORBIDDEN_TOKEN_KEYS = new Set([
   'rg_token',
   'api_token',
   'token',
+  'cookie',
+  'cookies',
+  'authorization',
+  'set-cookie',
 ]);
 
 export function assertNoExternalApiTokens(payload: unknown): void {
@@ -238,9 +268,9 @@ function createDefaultWorkspace(displayName: string): LocalUserWorkspace {
     settings: {
       displayName,
       autoSyncIntervalMinutes: 15,
-      maqamBaseUrl: 'https://elmakam.net/api/',
+      maqamBaseUrl: DEFAULT_MAQAM_BASE_URL,
       maqamEndpointPath: 'cars/admin-filter/availability-count',
-      rgBaseUrl: 'https://api.rentalgate.net/api/',
+      rgBaseUrl: DEFAULT_RG_BASE_URL,
       rgReadPath: '',
       rgUpdatePath: '',
       rgUpdateMethod: 'PUT',
@@ -766,6 +796,65 @@ export async function updateMappingsAndSettings(
   }
 ) {
   assertNoExternalApiTokens(payload);
+
+  // Validate separated Maqam & Rental Gate URLs using URL constructor before persisting
+  if (payload.settings) {
+    const s = payload.settings;
+    if (s.maqamBaseUrl !== undefined || s.maqamEndpointPath !== undefined) {
+      const mBase = s.maqamBaseUrl ?? DEFAULT_MAQAM_BASE_URL;
+      const mPath = s.maqamEndpointPath ?? 'cars/admin-filter/availability-count';
+      const check = buildValidatedApiUrl({
+        service: 'maqam',
+        baseUrl: mBase,
+        endpointPath: mPath,
+        queryParams: { page: 0, size: 50 },
+      });
+      if (!check.ok) {
+        throw new Error(`إعدادات المقام غير صالحة: ${check.error}`);
+      }
+      s.maqamBaseUrl = check.normalizedBaseUrl;
+    }
+
+    if (s.rgBaseUrl !== undefined || s.rgReadPath !== undefined || s.rgUpdatePath !== undefined) {
+      const rBase = s.rgBaseUrl ?? DEFAULT_RG_BASE_URL;
+      if (s.rgBaseUrl !== undefined) {
+        // Validate Base URL host & HTTPS even if paths are still empty
+        const baseCheck = buildValidatedApiUrl({
+          service: 'rentalgate',
+          baseUrl: rBase,
+          endpointPath: s.rgReadPath?.trim() ? s.rgReadPath : 'health-check-placeholder',
+        });
+        if (!baseCheck.ok && baseCheck.code !== 'MISSING_ENDPOINT') {
+          throw new Error(`إعدادات Rental Gate غير صالحة: ${baseCheck.error}`);
+        }
+        if (baseCheck.ok) {
+          s.rgBaseUrl = baseCheck.normalizedBaseUrl;
+        }
+      }
+      if (s.rgReadPath && s.rgReadPath.trim()) {
+        const readCheck = buildValidatedApiUrl({
+          service: 'rentalgate',
+          baseUrl: rBase,
+          endpointPath: s.rgReadPath,
+        });
+        if (!readCheck.ok) {
+          throw new Error(`مسار قراءة Rental Gate غير صالح: ${readCheck.error}`);
+        }
+      }
+      if (s.rgUpdatePath && s.rgUpdatePath.trim()) {
+        const updCheck = buildValidatedApiUrl({
+          service: 'rentalgate',
+          baseUrl: rBase,
+          endpointPath: s.rgUpdatePath,
+          pathParams: { branchId: 'sample-branch', carId: 'sample-car' },
+        });
+        if (!updCheck.ok) {
+          throw new Error(`مسار تعديل Rental Gate غير صالح: ${updCheck.error}`);
+        }
+      }
+    }
+  }
+
   const now = new Date().toISOString();
   const sb = createSupabaseUserClient(accessToken);
 
@@ -775,9 +864,9 @@ export async function updateMappingsAndSettings(
         user_id: user.id,
         display_name: payload.settings.displayName ?? user.displayName,
         auto_sync_interval_minutes: payload.settings.autoSyncIntervalMinutes ?? 15,
-        maqam_base_url: payload.settings.maqamBaseUrl ?? 'https://elmakam.net/api/',
+        maqam_base_url: payload.settings.maqamBaseUrl ?? DEFAULT_MAQAM_BASE_URL,
         maqam_endpoint_path: payload.settings.maqamEndpointPath ?? 'cars/admin-filter/availability-count',
-        rg_base_url: payload.settings.rgBaseUrl ?? 'https://api.rentalgate.net/api/',
+        rg_base_url: payload.settings.rgBaseUrl ?? DEFAULT_RG_BASE_URL,
         rg_read_path: payload.settings.rgReadPath ?? '',
         rg_update_path: payload.settings.rgUpdatePath ?? '',
         rg_update_method: payload.settings.rgUpdateMethod ?? 'PUT',

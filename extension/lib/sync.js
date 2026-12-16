@@ -4,6 +4,8 @@ import {
   fetchAllMaqamInventory,
   fetchRentalGateInventory,
   updateRentalGateStockAndVerify,
+  testMaqamConnection,
+  testRentalGateConnection,
   sanitizeText,
 } from './api.js';
 import { DEFAULT_SYNONYMS } from './matching.js';
@@ -299,7 +301,47 @@ export async function runFullSyncCycle({ isDryRun = false, singleTargetKey = nul
       return { ok: false, error: 'يجب إتمام اختبار تحديث سيارة واحدة بموافقة المستخدم أولاً قبل المزامنة الجماعية.' };
     }
 
-    // 1. Read all pages from Maqam
+    // 0. Independent Pre-Flight Connection Check for EACH platform before reading/writing inventory
+    // Guarantees zero inventory mutation if URL is invalid or either platform fails (400/401/403/404/429/500).
+    const maqamPreflight = await testMaqamConnection(state.maqamConnection);
+    if (!maqamPreflight.ok) {
+      if (maqamPreflight.authExpired) {
+        state.maqamConnection.status = 'expired';
+        state.autoSyncEnabled = false;
+        await chrome.alarms.clear('maqam_rg_auto_sync');
+      } else {
+        state.maqamConnection.status = 'error';
+      }
+      state.maqamConnection.lastError = maqamPreflight.error;
+      state = appendLog(state, 'error', `فشل فحص الاتصال المستقل بالمقام قبل المزامنة (لم يتم تغيير أي مخزون): ${maqamPreflight.error}`);
+      state = { ...state, syncInProgress: false };
+      await saveState(state);
+      return { ok: false, error: maqamPreflight.error };
+    }
+    state.maqamConnection.status = 'connected';
+    state.maqamConnection.lastSuccessAt = new Date().toISOString();
+    state.maqamConnection.lastError = null;
+
+    const rgPreflight = await testRentalGateConnection(state.rgConnection, state.rgEndpoints);
+    if (!rgPreflight.ok) {
+      if (rgPreflight.authExpired) {
+        state.rgConnection.status = 'expired';
+        state.autoSyncEnabled = false;
+        await chrome.alarms.clear('maqam_rg_auto_sync');
+      } else {
+        state.rgConnection.status = 'error';
+      }
+      state.rgConnection.lastError = rgPreflight.error;
+      state = appendLog(state, 'error', `فشل فحص الاتصال المستقل بـ Rental Gate قبل المزامنة (لم يتم تغيير أي مخزون): ${rgPreflight.error}`);
+      state = { ...state, syncInProgress: false };
+      await saveState(state);
+      return { ok: false, error: rgPreflight.error };
+    }
+    state.rgConnection.status = 'connected';
+    state.rgConnection.lastSuccessAt = new Date().toISOString();
+    state.rgConnection.lastError = null;
+
+    // 1. Read all pages from Maqam (zero inventory changes until BOTH reads succeed)
     const maqamRes = await fetchAllMaqamInventory(state.maqamConnection, state.maqamFields);
     if (!maqamRes.ok) {
       if (maqamRes.authExpired) {
@@ -310,7 +352,7 @@ export async function runFullSyncCycle({ isDryRun = false, singleTargetKey = nul
         state.maqamConnection.status = 'error';
       }
       state.maqamConnection.lastError = maqamRes.error;
-      state = appendLog(state, 'error', `توقفت المزامنة بأمان: فشل قراءة المقام — ${maqamRes.error}`);
+      state = appendLog(state, 'error', `توقفت المزامنة بأمان دون تغيير المخزون: فشل قراءة المقام — ${maqamRes.error}`);
       state = { ...state, syncInProgress: false };
       await saveState(state);
       return { ok: false, error: maqamRes.error };
@@ -327,12 +369,13 @@ export async function runFullSyncCycle({ isDryRun = false, singleTargetKey = nul
         state.rgConnection.status = 'error';
       }
       state.rgConnection.lastError = rgRes.error;
-      state = appendLog(state, 'error', `توقفت المزامنة بأمان: فشل قراءة Rental Gate — ${rgRes.error}`);
+      state = appendLog(state, 'error', `توقفت المزامنة بأمان دون تغيير المخزون: فشل قراءة Rental Gate — ${rgRes.error}`);
       state = { ...state, syncInProgress: false };
       await saveState(state);
       return { ok: false, error: rgRes.error };
     }
 
+    // Only commit fetched snapshots once BOTH platforms succeeded cleanly
     state.maqamInventory = maqamRes.records;
     state.rgInventory = rgRes.records;
 

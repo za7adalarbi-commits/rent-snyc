@@ -154,20 +154,20 @@ export function DashboardView({
         <div className="rounded-lg border border-slate-200 bg-white p-5">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="text-xs text-slate-500">المصدر — نظام المقام (التوكن محلي في Chrome)</div>
+              <div className="text-xs text-slate-500">المصدر — نظام المقام (admin.almaqamrc.com.sa/cars)</div>
               <div className={`mt-1 text-base font-bold ${maqamMeta.color}`}>
                 {maqamMeta.label}
               </div>
               <div className="mt-1.5 break-all text-right font-mono text-xs text-slate-500" dir="ltr">
-                https://elmakam.net/api/cars/admin-filter/availability-count?page=0&amp;size=50
+                {workspace.settings.maqamBaseUrl}{workspace.settings.maqamEndpointPath}
               </div>
             </div>
             <button
               type="button"
-              onClick={() => onNavigate('devices')}
+              onClick={() => onNavigate('account')}
               className="shrink-0 text-xs font-semibold text-teal-700 hover:text-teal-900 whitespace-nowrap"
             >
-              حالة الأجهزة
+              فحص المقام
             </button>
           </div>
           <div className="mt-3 border-t border-slate-100 pt-3 text-xs text-slate-500">
@@ -181,12 +181,12 @@ export function DashboardView({
         <div className="rounded-lg border border-slate-200 bg-white p-5">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="text-xs text-slate-500">النظام المستهدف — Rental Gate (التوكن محلي في Chrome)</div>
+              <div className="text-xs text-slate-500">النظام المستهدف — Rental Gate (vendor.rentalgate.net)</div>
               <div className={`mt-1 text-base font-bold ${rgMeta.color}`}>
                 {rgMeta.label}
               </div>
               <div className="mt-1.5 break-all text-right font-mono text-xs text-slate-500" dir="ltr">
-                https://api.rentalgate.net/api/
+                {workspace.settings.rgBaseUrl}
               </div>
             </div>
             <button
@@ -194,7 +194,7 @@ export function DashboardView({
               onClick={() => onNavigate('account')}
               className="shrink-0 text-xs font-semibold text-teal-700 hover:text-teal-900 whitespace-nowrap"
             >
-              مسارات API
+              فحص Rental Gate
             </button>
           </div>
           <div className="mt-3 border-t border-slate-100 pt-3 text-xs text-slate-500">
@@ -202,7 +202,7 @@ export function DashboardView({
             <span className="font-semibold text-slate-700">
               {workspace.settings.rgDocsConfirmed
                 ? 'تم تأكيد المسار الرسمي'
-                : 'بانتظار توثيق مسار تعديل المخزون الرسمي'}
+                : 'بانتظار توثيق مسار تعديل المخزون من Network/API'}
             </span>
           </div>
         </div>
