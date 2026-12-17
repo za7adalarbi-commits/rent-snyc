@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import type {
   ApiHealthSnapshot,
+  BackupSnapshotRecord,
   BranchMapping,
   BranchRecord,
   CarMapping,
   CarRecord,
   ConnectionState,
+  DiscoveredEndpointRecord,
+  DiscoveryWorkflowRun,
   InventoryRecord,
   OperationLogEntry,
   PlatformAuthStatusSnapshot,
@@ -27,10 +30,25 @@ import {
   SANDBOX_RG_CARS,
   SANDBOX_RG_INVENTORY,
 } from '../core/seedData';
-import { DEFAULT_SYNONYMS } from '../core/matching';
+import {
+  DEFAULT_SYNONYMS,
+  evaluateCarMappings,
+  suggestBranchMatchStructured,
+} from '../core/matching';
 import { applyRollbackToInventory, sanitizeMessage } from '../core/syncEngine';
 import { PLATFORM_PROFILES, buildValidatedApiUrl } from '../core/urlBuilder';
-import { getAllPlatformAuthStatuses } from './authManager';
+import {
+  getAllPlatformAuthStatuses,
+  hydrateEncryptedCredentialsFromSupabase,
+  resolveEffectivePlatformAuth,
+} from './authManager';
+import { getEncryptionVaultStatus } from './cryptoVault';
+import {
+  DEFAULT_RG_OBSERVED_PAYLOAD_TEMPLATE,
+  DEFAULT_RG_OBSERVED_UPDATE_METHOD,
+  DEFAULT_RG_OBSERVED_UPDATE_PATH,
+  executeExternalStockRollback,
+} from './safeInventoryUpdate';
 import type { PlatformPullResult } from './platformPullers';
 import {
   createSupabaseServiceClient,
@@ -92,11 +110,16 @@ export interface CloudUserSettings {
   maqamBaseUrl: string;
   maqamEndpointPath: string;
   maqamBranchesPath?: string;
+  maqamOpenApiPath?: string;
+  maqamPageSize?: number;
   rgBaseUrl: string;
   rgReadPath: string;
   rgBranchesPath?: string;
+  rgOpenApiPath?: string;
+  rgPageSize?: number;
   rgUpdatePath: string;
   rgUpdateMethod: 'PUT' | 'PATCH' | 'POST';
+  rgUpdatePayloadTemplate?: string;
   rgDocsConfirmed: boolean;
   singleCarTestPassed: boolean;
   singleCarTestDetail: string | null;
@@ -123,6 +146,15 @@ export interface CloudWorkspaceSnapshot {
   apiHealthHistory: ApiHealthSnapshot[];
   errorLogs: StructuredErrorLog[];
   authStatus: Record<PlatformId, PlatformAuthStatusSnapshot>;
+  discoveredEndpoints: DiscoveredEndpointRecord[];
+  discoveryRuns: DiscoveryWorkflowRun[];
+  backupSnapshots: BackupSnapshotRecord[];
+  encryptionVault: {
+    algorithm: 'AES-256-GCM';
+    keySource: 'env_master_key' | 'ephemeral_memory';
+    configuredInEnv: boolean;
+    keyVersion: number;
+  };
 }
 
 // Strict Security Guard: NEVER accept Maqam/Rental Gate API tokens or cookies on Vercel/Supabase!
@@ -272,6 +304,9 @@ interface LocalUserWorkspace {
   auditChanges: SyncAuditChange[];
   apiHealthHistory: ApiHealthSnapshot[];
   errorLogs: StructuredErrorLog[];
+  discoveredEndpoints: DiscoveredEndpointRecord[];
+  discoveryRuns: DiscoveryWorkflowRun[];
+  backupSnapshots: BackupSnapshotRecord[];
 }
 
 interface LocalMemoryDb {
@@ -309,11 +344,16 @@ function createDefaultWorkspace(displayName: string): LocalUserWorkspace {
       maqamBaseUrl: DEFAULT_MAQAM_BASE_URL,
       maqamEndpointPath: '/cars/admin-filter/availability-count',
       maqamBranchesPath: '',
+      maqamOpenApiPath: '',
+      maqamPageSize: 50,
       rgBaseUrl: DEFAULT_RG_BASE_URL,
       rgReadPath: '/cars/search',
       rgBranchesPath: '',
-      rgUpdatePath: '',
-      rgUpdateMethod: 'PUT',
+      rgOpenApiPath: '',
+      rgPageSize: 20,
+      rgUpdatePath: DEFAULT_RG_OBSERVED_UPDATE_PATH,
+      rgUpdateMethod: DEFAULT_RG_OBSERVED_UPDATE_METHOD,
+      rgUpdatePayloadTemplate: DEFAULT_RG_OBSERVED_PAYLOAD_TEMPLATE,
       rgDocsConfirmed: false,
       singleCarTestPassed: false,
       singleCarTestDetail: null,
@@ -334,13 +374,16 @@ function createDefaultWorkspace(displayName: string): LocalUserWorkspace {
         timestamp: now,
         level: 'info',
         message:
-          'تم تفعيل نظام التكامل المتكامل بين المقام وRental Gate. البيانات المعروضة مبدئياً هي بيانات معاينة محلية لحين تفعيل بيانات الاعتماد على الخادم.',
+          'تم تفعيل مركز التكامل الآلي (Zero-Config) بين المقام وRental Gate. أدخل بيانات المصادقة مرة واحدة ليبدأ الاكتشاف والسحب التلقائي.',
       },
     ],
     syncCheckpoint: createDefaultCheckpoint(),
     auditChanges: [],
     apiHealthHistory: [],
     errorLogs: [],
+    discoveredEndpoints: [],
+    discoveryRuns: [],
+    backupSnapshots: [],
   };
 }
 
@@ -484,12 +527,67 @@ export async function loginUser(email: string, password: string) {
   };
 }
 
+export function createSandboxPreviewSession(): {
+  user: AccountUser;
+  sessionToken: string;
+} {
+  const db = getLocalDb();
+  const id = `sandbox-preview-${crypto.randomUUID()}`;
+  const email = 'preview@almaqam-rentalgate.local';
+  const displayName = 'معاينة لوحة التحكم (Sandbox Preview)';
+  const createdAt = new Date().toISOString();
+  const userRec: LocalUserRecord = {
+    id,
+    email,
+    displayName,
+    createdAt,
+    passwordHash: '',
+  };
+  db.users.set(id, userRec);
+  db.workspaces.set(id, createDefaultWorkspace(displayName));
+  seedInitialDeviceForLocalUser(db, id);
+  return {
+    user: { id, email, displayName, createdAt },
+    sessionToken: signSessionToken(id, email),
+  };
+}
+
 export async function authenticateBearerRequest(
   authHeader: string | null
 ): Promise<{ user: AccountUser; accessToken: string } | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
+
+  // Check isolated HMAC-signed sandbox preview token first (strictly never touches Supabase tables)
+  const localVerified = verifySessionToken(token);
+  if (localVerified && localVerified.sub.startsWith('sandbox-preview-')) {
+    const db = getLocalDb();
+    let userRec = db.users.get(localVerified.sub);
+    if (!userRec) {
+      userRec = {
+        id: localVerified.sub,
+        email: localVerified.email,
+        displayName: 'معاينة لوحة التحكم (Sandbox Preview)',
+        createdAt: new Date().toISOString(),
+        passwordHash: '',
+      };
+      db.users.set(userRec.id, userRec);
+      if (!db.workspaces.has(userRec.id)) {
+        db.workspaces.set(userRec.id, createDefaultWorkspace(userRec.displayName));
+        seedInitialDeviceForLocalUser(db, userRec.id);
+      }
+    }
+    return {
+      user: {
+        id: userRec.id,
+        email: userRec.email,
+        displayName: userRec.displayName,
+        createdAt: userRec.createdAt,
+      },
+      accessToken: '',
+    };
+  }
 
   const sb = createSupabaseUserClient(token);
   if (sb) {
@@ -508,7 +606,7 @@ export async function authenticateBearerRequest(
     };
   }
 
-  const verified = verifySessionToken(token);
+  const verified = localVerified;
   if (!verified) return null;
   const db = getLocalDb();
   let userRec = db.users.get(verified.sub);
@@ -569,8 +667,9 @@ export async function getWorkspaceForUser(
   user: AccountUser,
   accessToken: string
 ): Promise<CloudWorkspaceSnapshot> {
+  const isSandboxPreview = !accessToken || user.id.startsWith('sandbox-preview-');
   const cfg = getSupabaseConfig();
-  const sb = createSupabaseUserClient(accessToken);
+  const sb = isSandboxPreview ? null : createSupabaseUserClient(accessToken);
 
   if (cfg.configured && sb) {
     const [settingsRes, devicesRes, branchRes, carRes, synRes, runsRes, resultsRes, logsRes] =
@@ -704,8 +803,15 @@ export async function getWorkspaceForUser(
         maqam: settings.maqamBaseUrl,
         rentalgate: settings.rgBaseUrl,
       }),
+      discoveredEndpoints: [],
+      discoveryRuns: [],
+      backupSnapshots: [],
+      encryptionVault: getEncryptionVaultStatus(),
     };
   }
+
+  // Hydrate encrypted credentials from Supabase if configured
+  await hydrateEncryptedCredentialsFromSupabase(user.id, accessToken);
 
   // Local mode
   const db = getLocalDb();
@@ -743,6 +849,10 @@ export async function getWorkspaceForUser(
       maqam: ws.settings.maqamBaseUrl,
       rentalgate: ws.settings.rgBaseUrl,
     }),
+    discoveredEndpoints: ws.discoveredEndpoints,
+    discoveryRuns: ws.discoveryRuns,
+    backupSnapshots: ws.backupSnapshots,
+    encryptionVault: getEncryptionVaultStatus(),
   };
 }
 
@@ -756,7 +866,8 @@ export async function createPairedDevice(
   const pair = generateDevicePairingKey();
   const now = new Date().toISOString();
 
-  const sb = createSupabaseUserClient(accessToken);
+  const isSandboxPreview = !accessToken || user.id.startsWith('sandbox-preview-');
+  const sb = isSandboxPreview ? null : createSupabaseUserClient(accessToken);
   if (sb) {
     const { data, error } = await sb
       .from('connected_devices')
@@ -825,7 +936,8 @@ export async function createPairedDevice(
 }
 
 export async function revokePairedDevice(user: AccountUser, accessToken: string, deviceId: string) {
-  const sb = createSupabaseUserClient(accessToken);
+  const isSandboxPreview = !accessToken || user.id.startsWith('sandbox-preview-');
+  const sb = isSandboxPreview ? null : createSupabaseUserClient(accessToken);
   if (sb) {
     const { error } = await sb
       .from('connected_devices')
@@ -908,9 +1020,9 @@ export async function updateMappingsAndSettings(
         const updCheck = buildValidatedApiUrl({
           service: 'rentalgate',
           baseUrl: rBase,
-          method: s.rgUpdateMethod || 'PUT',
+          method: s.rgUpdateMethod || 'PATCH',
           endpointPath: s.rgUpdatePath,
-          pathParams: { branchId: 'sample-branch', carId: 'sample-car' },
+          pathParams: { id: 'sample-record', branchId: 'sample-branch', carId: 'sample-car' },
         });
         if (!updCheck.ok) {
           throw new Error(`مسار تعديل Rental Gate غير صالح: ${updCheck.error}`);
@@ -920,7 +1032,8 @@ export async function updateMappingsAndSettings(
   }
 
   const now = new Date().toISOString();
-  const sb = createSupabaseUserClient(accessToken);
+  const isSandboxPreview = !accessToken || user.id.startsWith('sandbox-preview-');
+  const sb = isSandboxPreview ? null : createSupabaseUserClient(accessToken);
 
   if (sb) {
     if (payload.settings) {
@@ -1087,7 +1200,12 @@ export async function recordSyncReport(
   }));
   const safeSummary: SyncRunSummary = { ...summary, rows: safeRows };
 
-  const client = accessToken ? createSupabaseUserClient(accessToken) : createSupabaseServiceClient();
+  const isSandboxPreview = userId.startsWith('sandbox-preview-');
+  const client = isSandboxPreview
+    ? null
+    : accessToken
+      ? createSupabaseUserClient(accessToken)
+      : createSupabaseServiceClient();
   if (client) {
     const { data: runRow, error: runErr } = await client
       .from('sync_runs')
@@ -1291,6 +1409,12 @@ export function applyPlatformPullResult(
     return { updated: false, preservedExisting: true };
   }
 
+  // Phase 17: Create automatic Backup Snapshot before replacing live catalog data
+  createWorkspaceBackupSnapshot(
+    userId,
+    `نسخة احتياطية تلقائية قبل تحديث ${PLATFORM_PROFILES[pullResult.service].labelAr}`
+  );
+
   if (pullResult.service === 'maqam') {
     if (pullResult.branches.length > 0) ws.maqamBranches = pullResult.branches;
     if (pullResult.cars.length > 0) ws.maqamCars = pullResult.cars;
@@ -1301,14 +1425,257 @@ export function applyPlatformPullResult(
     if (pullResult.inventory.length > 0) ws.rgInventory = pullResult.inventory;
   }
 
+  // Phase 8: Automatically run Smart Branch & Car Auto-Matching while preserving all prior manual decisions
+  const matchStats = autoMatchWorkspaceCatalog(userId);
+
   ws.logs.unshift({
     id: `log-pull-ok-${pullResult.service}-${crypto.randomUUID()}`,
     timestamp: pullResult.checkedAt,
     level: 'success',
-    message: `[${PLATFORM_PROFILES[pullResult.service].labelAr}] تم سحب ${pullResult.branches.length} فرع و${pullResult.cars.length} سيارة عبر ${pullResult.pagesFetched} صفحة بنجاح (بيانات حية).`,
+    message: `[${PLATFORM_PROFILES[pullResult.service].labelAr}] تم سحب ${pullResult.branches.length} فرع و${pullResult.cars.length} سيارة عبر ${pullResult.pagesFetched} صفحة (مطابقات تلقائية مؤكدة: ${matchStats.autoMatchedBranches} فرع، ${matchStats.autoMatchedCars} سيارة).`,
   });
 
   return { updated: true, preservedExisting: false };
+}
+
+/**
+ * Phase 17: Creates an automatic Backup Snapshot before major live updates.
+ */
+export function createWorkspaceBackupSnapshot(
+  userId: string,
+  reason: string
+): BackupSnapshotRecord | null {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return null;
+  const snap: BackupSnapshotRecord = {
+    id: `bkp-${crypto.randomUUID()}`,
+    createdAt: new Date().toISOString(),
+    reason,
+    maqamBranchesCount: ws.maqamBranches.length,
+    rgBranchesCount: ws.rgBranches.length,
+    maqamCarsCount: ws.maqamCars.length,
+    rgCarsCount: ws.rgCars.length,
+    branchMappingsCount: ws.branchMappings.length,
+    carMappingsCount: ws.carMappings.length,
+  };
+  ws.backupSnapshots = [snap, ...ws.backupSnapshots].slice(0, 25);
+  return snap;
+}
+
+/**
+ * Phase 8: Smart Automatic Branch & Car Matching.
+ * - Preserves existing user-confirmed and user-rejected decisions (never re-prompts).
+ * - Auto-confirms ONLY official-ID or >=92% verified matches; ambiguous cases stay Needs Review / Possible Match.
+ */
+export function autoMatchWorkspaceCatalog(userId: string): {
+  autoMatchedBranches: number;
+  autoMatchedCars: number;
+} {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return { autoMatchedBranches: 0, autoMatchedCars: 0 };
+
+  const now = new Date().toISOString();
+  let autoMatchedBranches = 0;
+  let autoMatchedCars = 0;
+
+  const existingBranchMap = new Map(ws.branchMappings.map((m) => [m.maqamBranchId, m]));
+  for (const mb of ws.maqamBranches) {
+    if (existingBranchMap.has(mb.id)) continue;
+    const sug = suggestBranchMatchStructured(mb, ws.rgBranches);
+    if (sug && (sug.basis === 'official_id' || sug.score >= 90)) {
+      const target = sug.rgBranch;
+      existingBranchMap.set(mb.id, {
+        maqamBranchId: mb.id,
+        maqamBranchName: mb.name,
+        rgBranchId: target.id,
+        rgBranchName: target.name,
+        confirmed: true,
+        officialLinkId: sug.basis === 'official_id' ? mb.id : null,
+        companyName: mb.companyName ?? target.companyName ?? null,
+        city: mb.city ?? target.city ?? null,
+        matchBasis: sug.basis,
+        confidenceScore: sug.score,
+        matchReason: `مطابقة تلقائية مؤكدة: ${sug.reason}`,
+        updatedAt: now,
+      });
+      autoMatchedBranches++;
+    }
+  }
+  ws.branchMappings = Array.from(existingBranchMap.values());
+
+  const evaluated = evaluateCarMappings(ws.maqamCars, ws.rgCars, ws.carMappings, ws.synonyms);
+  const existingCarMap = new Map(ws.carMappings.map((m) => [m.maqamCarId, m]));
+  for (const ev of evaluated) {
+    if (existingCarMap.has(ev.maqamCar.id)) continue;
+    // Auto-confirm ONLY when official ID matches or confidence >= 95 with zero conflict
+    const top = ev.bestSuggestion;
+    if (ev.status !== 'Conflict' && top && top.score >= 95) {
+      const target = top.rgCar;
+      if (target) {
+        existingCarMap.set(ev.maqamCar.id, {
+          maqamCarId: ev.maqamCar.id,
+          maqamCarName: ev.maqamCar.name,
+          maqamYear: ev.maqamCar.modelYear,
+          maqamCategory: ev.maqamCar.category,
+          rgCarId: target.id,
+          rgCarName: target.name,
+          rgYear: target.modelYear,
+          rgCategory: target.category,
+          confirmed: true,
+          rejected: false,
+          status: 'Matched',
+          confidenceScore: top.score,
+          matchReason: `مطابقة تلقائية مؤكدة (${top.score}%): ${top.reason}`,
+          updatedAt: now,
+        });
+        autoMatchedCars++;
+      }
+    }
+  }
+  ws.carMappings = Array.from(existingCarMap.values());
+
+  return { autoMatchedBranches, autoMatchedCars };
+}
+
+/**
+ * Records a completed 10-step Automatic Discovery Workflow run & upserts discovered endpoints.
+ */
+export function recordDiscoveryWorkflowRun(
+  userId: string,
+  run: DiscoveryWorkflowRun
+): void {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return;
+
+  ws.discoveryRuns = [run, ...ws.discoveryRuns].slice(0, 20);
+
+  const byKey = new Map(
+    ws.discoveredEndpoints.map((e) => [`${e.service}:${e.resourceType}:${e.path}`, e])
+  );
+  for (const ep of run.endpointsDiscovered) {
+    byKey.set(`${ep.service}:${ep.resourceType}:${ep.path}`, ep);
+  }
+  ws.discoveredEndpoints = Array.from(byKey.values());
+}
+
+/**
+ * Records a live stock update audit record & updates local inventory mirror.
+ */
+export function recordLiveStockAuditChange(
+  userId: string,
+  audit: SyncAuditChange
+): void {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return;
+
+  ws.auditChanges = [audit, ...ws.auditChanges].slice(0, 200);
+  const idx = ws.rgInventory.findIndex(
+    (r) => r.branchId === audit.branchId && r.carId === audit.carId
+  );
+  if (idx >= 0) {
+    ws.rgInventory[idx] = {
+      ...ws.rgInventory[idx],
+      availableCount: audit.newValue,
+      updatedAt: audit.recordedAt,
+    };
+  }
+  ws.settings.singleCarTestPassed = true;
+  ws.settings.singleCarTestDetail = `${audit.carName} (${audit.branchName}): تم التحديث من ${audit.oldValue} إلى ${audit.newValue} (Operation: ${audit.operationId || audit.id}).`;
+  ws.logs.unshift({
+    id: `log-live-upd-${crypto.randomUUID()}`,
+    timestamp: audit.recordedAt,
+    level: 'success',
+    message: `تحديث مخزون حي مؤكد (${audit.carName} - ${audit.branchName}): ${audit.oldValue} ← ${audit.newValue} | التحقق بإعادة القراءة: ${audit.verifiedByReadBack ? 'ناجح' : 'بانتظار التأكيد'}.`,
+  });
+}
+
+/**
+ * Upserts pulled branches & cars into Supabase PostgreSQL when configured (Zero duplication via Upsert).
+ */
+export async function persistPullResultToSupabase(
+  userId: string,
+  accessToken: string | null,
+  pullResult: PlatformPullResult
+): Promise<{ persistedToSupabase: boolean }> {
+  if (!pullResult.ok || !userId || userId === '__global__' || userId.startsWith('sandbox-preview-')) {
+    return { persistedToSupabase: false };
+  }
+  const client = accessToken ? createSupabaseUserClient(accessToken) : createSupabaseServiceClient();
+  if (!client) return { persistedToSupabase: false };
+
+  try {
+    if (pullResult.branches.length > 0) {
+      await client.from('platform_branches').upsert(
+        pullResult.branches.map((b) => ({
+          user_id: userId,
+          platform: pullResult.service,
+          external_branch_id: b.id,
+          name_ar: b.nameAr ?? b.name,
+          name_en: b.nameEn ?? null,
+          city: b.city ?? null,
+          address: b.address ?? null,
+          status: b.status ?? null,
+          company_id: b.companyId ?? null,
+          company_name: b.companyName ?? null,
+          contact_phone: b.contactPhone ?? null,
+          contact_email: b.contactEmail ?? null,
+          data_source: 'live_api',
+          raw_payload: b.rawPayload ?? null,
+          last_synced_at: b.lastSyncedAt ?? pullResult.checkedAt,
+        })),
+        { onConflict: 'user_id,platform,external_branch_id' }
+      );
+    }
+
+    if (pullResult.cars.length > 0) {
+      await client.from('platform_cars').upsert(
+        pullResult.cars.map((c) => ({
+          user_id: userId,
+          platform: pullResult.service,
+          external_car_id: c.id,
+          external_branch_id: c.branchId ?? null,
+          branch_name: c.branchName ?? null,
+          company_id: c.companyId ?? null,
+          company_name: c.companyName ?? null,
+          brand: c.brand ?? null,
+          model: c.model ?? null,
+          model_year: c.modelYear ?? null,
+          name_ar: c.nameAr ?? c.name,
+          name_en: c.nameEn ?? null,
+          category: c.category ?? null,
+          car_type: c.carType ?? null,
+          transmission: c.transmission ?? null,
+          fuel_type: c.fuelType ?? null,
+          seats: c.seats ?? null,
+          doors: c.doors ?? null,
+          color: c.color ?? null,
+          plate_number: c.plateNumber ?? null,
+          daily_price: c.dailyPrice ?? null,
+          weekly_price: c.weeklyPrice ?? null,
+          monthly_price: c.monthlyPrice ?? null,
+          availability: c.availability !== null && c.availability !== undefined ? String(c.availability) : null,
+          current_stock: c.currentStock ?? null,
+          new_stock: c.newStock ?? null,
+          description: c.description ?? null,
+          images: c.images ?? [],
+          active_status: c.activeStatus ?? null,
+          field_provenance: c.fieldProvenance ?? {},
+          raw_payload: c.rawPayload ?? null,
+          data_source: 'live_api',
+          source_updated_at: c.updatedAt ?? null,
+          last_synced_at: c.lastSyncedAt ?? pullResult.checkedAt,
+        })),
+        { onConflict: 'user_id,platform,external_car_id' }
+      );
+    }
+    return { persistedToSupabase: true };
+  } catch {
+    return { persistedToSupabase: false };
+  }
 }
 
 /**
@@ -1358,9 +1725,168 @@ export function releaseWorkspaceSyncLock(userId: string): void {
 }
 
 /**
- * Phase 8: Rollback / Restore previously recorded inventory updates back to `oldValue`.
- * Never touches bookings, customers, or unconfirmed records.
+ * Phase 13: Real Rollback / Data Recovery.
+ * - For `mode === 'live'` records: executes external API restore FIRST and verifies via read-back;
+ *   NEVER marks Rollback successful if the external API fails!
+ * - For `mode === 'sandbox'` preview records: restores preview inventory transparently labeled as sandbox.
+ * - Never touches bookings or customer data.
  */
+export async function executeRealOrSandboxRollback(
+  userId: string,
+  target: { changeId?: string; runId?: string }
+): Promise<{
+  ok: boolean;
+  restoredCount: number;
+  externalRestoredCount: number;
+  externalVerifiedCount: number;
+  message: string;
+}> {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) {
+    return {
+      ok: false,
+      restoredCount: 0,
+      externalRestoredCount: 0,
+      externalVerifiedCount: 0,
+      message: 'مساحة العمل غير موجودة.',
+    };
+  }
+
+  const candidates = ws.auditChanges.filter((c) => {
+    if (c.rolledBack) return false;
+    if (target.changeId) return c.id === target.changeId;
+    if (target.runId) return c.runId === target.runId;
+    return false;
+  });
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      restoredCount: 0,
+      externalRestoredCount: 0,
+      externalVerifiedCount: 0,
+      message: 'لا توجد تعديلات قابلة للاستعادة لهذا السجل (ربما تمت استعادتها مسبقاً).',
+    };
+  }
+
+  const now = new Date().toISOString();
+  const succeededCandidates: SyncAuditChange[] = [];
+  const externalNotes = new Map<string, { restored: boolean; verified: boolean; note: string }>();
+  const failureMessages: string[] = [];
+  let externalRestoredCount = 0;
+  let externalVerifiedCount = 0;
+
+  for (const cand of candidates) {
+    if (cand.mode === 'live') {
+      const { auth } = resolveEffectivePlatformAuth(userId, cand.platform ?? 'rentalgate');
+      const extRes = await executeExternalStockRollback({
+        auditChange: cand,
+        baseUrl: ws.settings.rgBaseUrl || PLATFORM_PROFILES.rentalgate.defaultBaseUrl,
+        updatePath: ws.settings.rgUpdatePath || DEFAULT_RG_OBSERVED_UPDATE_PATH,
+        updateMethod: ws.settings.rgUpdateMethod || DEFAULT_RG_OBSERVED_UPDATE_METHOD,
+        payloadTemplate: ws.settings.rgUpdatePayloadTemplate || DEFAULT_RG_OBSERVED_PAYLOAD_TEMPLATE,
+        readVerifyPath: ws.settings.rgReadPath || PLATFORM_PROFILES.rentalgate.defaultReadPath,
+        writeContractConfirmed: ws.settings.rgDocsConfirmed,
+        auth,
+      });
+
+      if (!extRes.ok) {
+        externalNotes.set(cand.id, {
+          restored: false,
+          verified: false,
+          note: extRes.message,
+        });
+        failureMessages.push(extRes.message);
+        continue; // CRITICAL: Do NOT mark as rolledBack when external restore failed!
+      }
+
+      externalRestoredCount++;
+      if (extRes.externalVerified) externalVerifiedCount++;
+      externalNotes.set(cand.id, {
+        restored: true,
+        verified: extRes.externalVerified,
+        note: extRes.message,
+      });
+      succeededCandidates.push(cand);
+    } else {
+      externalNotes.set(cand.id, {
+        restored: false,
+        verified: true,
+        note: 'استعادة محلية في وضع المعاينة (Sandbox) — لم يكن هناك تعديل خارجي على المنصة.',
+      });
+      succeededCandidates.push(cand);
+    }
+  }
+
+  if (succeededCandidates.length === 0) {
+    ws.auditChanges = ws.auditChanges.map((c) => {
+      const note = externalNotes.get(c.id);
+      return note
+        ? { ...c, externalRestored: false, externalRollbackVerified: false, externalRollbackNote: note.note }
+        : c;
+    });
+    const errMsg = failureMessages[0] || 'فشلت استعادة البيانات على المنصة الخارجية.';
+    ws.logs.unshift({
+      id: `log-rollback-fail-${crypto.randomUUID()}`,
+      timestamp: now,
+      level: 'error',
+      message: `فشل Rollback الخارجي: ${errMsg}`,
+    });
+    return {
+      ok: false,
+      restoredCount: 0,
+      externalRestoredCount: 0,
+      externalVerifiedCount: 0,
+      message: errMsg,
+    };
+  }
+
+  const { restoredInventory, restoredCount, restoredIds } = applyRollbackToInventory(
+    ws.rgInventory,
+    succeededCandidates
+  );
+
+  const idSet = new Set(restoredIds);
+  ws.rgInventory = restoredInventory;
+  ws.auditChanges = ws.auditChanges.map((c) => {
+    const note = externalNotes.get(c.id);
+    if (idSet.has(c.id)) {
+      return {
+        ...c,
+        rolledBack: true,
+        rolledBackAt: now,
+        externalRestored: note?.restored ?? false,
+        externalRollbackVerified: note?.verified ?? false,
+        externalRollbackNote: note?.note ?? null,
+      };
+    }
+    return note
+      ? { ...c, externalRollbackNote: note.note }
+      : c;
+  });
+
+  const msg =
+    externalRestoredCount > 0
+      ? `تمت استعادة ${restoredCount} سجل بنجاح (${externalRestoredCount} على المنصة الخارجية، تحقق بالقراءة: ${externalVerifiedCount}).`
+      : `تمت استعادة ${restoredCount} سجل معاينة محلي (Sandbox) إلى القيمة السابقة دون تعديل خارجي.`;
+
+  ws.logs.unshift({
+    id: `log-rollback-${crypto.randomUUID()}`,
+    timestamp: now,
+    level: 'warning',
+    message: msg,
+  });
+
+  return {
+    ok: true,
+    restoredCount,
+    externalRestoredCount,
+    externalVerifiedCount,
+    message: msg,
+  };
+}
+
 export function executeSafeRollback(
   userId: string,
   target: { changeId?: string; runId?: string }

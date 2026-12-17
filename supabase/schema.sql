@@ -17,11 +17,16 @@ create table if not exists public.user_settings (
   maqam_base_url text not null default 'https://elmakam.net/api',
   maqam_endpoint_path text not null default '/cars/admin-filter/availability-count',
   maqam_branches_path text not null default '',
+  maqam_openapi_path text not null default '',
+  maqam_page_size integer not null default 50 check (maqam_page_size >= 10 and maqam_page_size <= 200),
   rg_base_url text not null default 'https://api.rentalgate.net/api',
   rg_read_path text not null default '/cars/search',
   rg_branches_path text not null default '',
-  rg_update_path text not null default '',
-  rg_update_method text not null default 'PUT' check (rg_update_method in ('PUT', 'PATCH', 'POST')),
+  rg_openapi_path text not null default '',
+  rg_page_size integer not null default 20 check (rg_page_size >= 10 and rg_page_size <= 200),
+  rg_update_path text not null default '/company-car-branches/{id}/edit-stock',
+  rg_update_method text not null default 'PATCH' check (rg_update_method in ('PUT', 'PATCH', 'POST')),
+  rg_update_payload_template text not null default '{"newStock": {{newStock}}}',
   rg_docs_confirmed boolean not null default false,
   single_car_test_passed boolean not null default false,
   single_car_test_detail text,
@@ -244,8 +249,11 @@ create index if not exists idx_sync_results_user on public.sync_results(user_id,
 -- 11. سجل تغييرات القيم القديمة والجديدة ودعم الاستعادة (Rollback / Audit — Phase 8)
 create table if not exists public.sync_audit_changes (
   id uuid primary key default gen_random_uuid(),
+  operation_id text,
   user_id uuid not null references auth.users(id) on delete cascade,
   run_id text not null,
+  platform text not null default 'rentalgate' check (platform in ('maqam', 'rentalgate')),
+  record_id text,
   branch_id text not null,
   branch_name text not null,
   car_id text not null,
@@ -254,6 +262,9 @@ create table if not exists public.sync_audit_changes (
   new_value integer not null,
   rolled_back boolean not null default false,
   rolled_back_at timestamptz,
+  external_restored boolean not null default false,
+  external_rollback_verified boolean not null default false,
+  external_rollback_note text,
   mode text not null default 'sandbox' check (mode in ('sandbox', 'live')),
   verified_by_read_back boolean not null default false,
   recorded_at timestamptz not null default now()
@@ -367,3 +378,99 @@ create policy "Users manage own error logs" on public.error_logs
 
 create policy "Users read/insert own operation logs" on public.operation_logs
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- ============================================================================
+-- Phase 12-13 Tables (15-18): Encrypted Vault, Auto-Discovery & Backups
+-- ============================================================================
+
+-- 15. خزنة بيانات الاعتماد المشفرة (AES-256-GCM Ciphertext ONLY — ممنوع تخزين توكنات خام!)
+create table if not exists public.platform_credentials_encrypted (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  platform text not null check (platform in ('maqam', 'rentalgate')),
+  auth_scheme text not null default 'unverified',
+  custom_header_name text,
+  token_mask text not null default 'غير مُدخل',
+  has_token boolean not null default false,
+  has_cookie boolean not null default false,
+  encrypted_payload text not null,
+  iv text not null,
+  auth_tag text not null,
+  key_version integer not null default 1,
+  updated_at timestamptz not null default now(),
+  unique(user_id, platform)
+);
+
+create index if not exists idx_platform_creds_user on public.platform_credentials_encrypted(user_id);
+
+-- 16. مسارات API المكتشفة تلقائياً لكل منصة (Automatic Discovery Engine)
+create table if not exists public.discovered_endpoints (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  platform text not null check (platform in ('maqam', 'rentalgate')),
+  resource_type text not null,
+  method text not null default 'GET' check (method = 'GET'),
+  base_url text not null,
+  path text not null,
+  validated_url text,
+  query_params jsonb not null default '{}'::jsonb,
+  pagination_params jsonb not null default '{}'::jsonb,
+  status text not null default 'failed',
+  http_status integer,
+  records_sampled integer not null default 0,
+  sample_fields jsonb not null default '[]'::jsonb,
+  source text not null default 'verified_registry',
+  reason text not null default '',
+  checked_at timestamptz not null default now(),
+  unique(user_id, platform, resource_type, path)
+);
+
+create index if not exists idx_discovered_endpoints_user on public.discovered_endpoints(user_id, platform);
+
+-- 17. سجل دورات الاكتشاف والسحب التلقائي (10-Step Automatic Discovery Runs)
+create table if not exists public.discovery_runs (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  platform text not null check (platform in ('maqam', 'rentalgate')),
+  overall_status text not null default 'failed',
+  branches_imported integer not null default 0,
+  cars_imported integer not null default 0,
+  pages_retrieved integer not null default 0,
+  auto_matched_branches integer not null default 0,
+  auto_matched_cars integer not null default 0,
+  steps jsonb not null default '[]'::jsonb,
+  missing_requirements jsonb not null default '[]'::jsonb,
+  started_at timestamptz not null default now(),
+  finished_at timestamptz
+);
+
+create index if not exists idx_discovery_runs_user on public.discovery_runs(user_id, started_at desc);
+
+-- 18. لقطات النسخ الاحتياطي التلقائي قبل أي تحديث كبير (Backup & Data Recovery Strategy)
+create table if not exists public.workspace_backups (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  reason text not null,
+  snapshot_payload jsonb not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_workspace_backups_user on public.workspace_backups(user_id, created_at desc);
+
+alter table public.platform_credentials_encrypted enable row level security;
+alter table public.discovered_endpoints enable row level security;
+alter table public.discovery_runs enable row level security;
+alter table public.workspace_backups enable row level security;
+
+create policy "Users manage own encrypted credentials" on public.platform_credentials_encrypted
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Users manage own discovered endpoints" on public.discovered_endpoints
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Users manage own discovery runs" on public.discovery_runs
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Users manage own workspace backups" on public.workspace_backups
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+

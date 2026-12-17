@@ -13,11 +13,22 @@ import {
   Wrench,
   Link2,
   X,
+  PlugZap,
+  ShieldCheck,
+  SearchCode,
+  Compass,
+  Rocket,
 } from 'lucide-react';
+import type { LanguageCode } from '@/core/types';
 import type { AccountUser } from '@/lib/serverStore';
 
 export type NavTab =
   | 'dashboard'
+  | 'integration-center'
+  | 'credentials-manager'
+  | 'api-explorer'
+  | 'auto-discovery'
+  | 'deployment-center'
   | 'maqam-branches'
   | 'rg-branches'
   | 'maqam-cars'
@@ -37,11 +48,13 @@ interface SidebarProps {
   onSelectTab: (tab: NavTab) => void;
   user: AccountUser;
   storageMode: 'supabase' | 'local';
+  lang: LanguageCode;
   counts: {
     maqamBranches: number;
     rgBranches: number;
     maqamCars: number;
     rgCars: number;
+    discoveredEndpoints: number;
     errors: number;
   };
   mobileOpen: boolean;
@@ -49,43 +62,71 @@ interface SidebarProps {
 }
 
 interface NavGroup {
-  heading: string;
-  items: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard; countKey?: keyof SidebarProps['counts'] }>;
+  headingAr: string;
+  headingEn: string;
+  items: Array<{
+    id: NavTab;
+    labelAr: string;
+    labelEn: string;
+    icon: typeof LayoutDashboard;
+    countKey?: keyof SidebarProps['counts'];
+  }>;
 }
 
 const NAV_GROUPS: NavGroup[] = [
   {
-    heading: 'نظرة عامة ومصادر البيانات',
+    headingAr: 'التكامل والاكتشاف والنشر التلقائي',
+    headingEn: 'Integration, Discovery & Deployment',
     items: [
-      { id: 'dashboard', label: 'لوحة التحكم (Dashboard)', icon: LayoutDashboard },
-      { id: 'maqam-branches', label: 'فروع المقام', icon: Building2, countKey: 'maqamBranches' },
-      { id: 'rg-branches', label: 'فروع Rental Gate', icon: Building2, countKey: 'rgBranches' },
-      { id: 'maqam-cars', label: 'سيارات المقام', icon: CarFront, countKey: 'maqamCars' },
-      { id: 'rg-cars', label: 'سيارات Rental Gate', icon: CarFront, countKey: 'rgCars' },
+      { id: 'dashboard', labelAr: 'لوحة التحكم', labelEn: 'Dashboard', icon: LayoutDashboard },
+      { id: 'integration-center', labelAr: 'مركز التكامل (Wizard)', labelEn: 'Integration Center', icon: PlugZap },
+      { id: 'credentials-manager', labelAr: 'خزنة المفاتيح المشفرة', labelEn: 'Credentials Manager', icon: ShieldCheck },
+      { id: 'api-explorer', labelAr: 'مستكشف API (قراءة فقط)', labelEn: 'API Explorer (Read-Only)', icon: SearchCode },
+      {
+        id: 'auto-discovery',
+        labelAr: 'الاكتشاف التلقائي',
+        labelEn: 'Automatic Discovery',
+        icon: Compass,
+        countKey: 'discoveredEndpoints',
+      },
+      { id: 'deployment-center', labelAr: 'مركز النشر (GitHub/Vercel)', labelEn: 'Deployment Center', icon: Rocket },
     ],
   },
   {
-    heading: 'المطابقة ومقارنة المخزون',
+    headingAr: 'مصادر البيانات (الفروع والسيارات)',
+    headingEn: 'Data Sources (Branches & Cars)',
     items: [
-      { id: 'branch-mapping', label: 'مطابقة الفروع', icon: Link2 },
-      { id: 'car-mapping', label: 'مطابقة السيارات', icon: Link2 },
-      { id: 'inventory-comparison', label: 'مقارنة المخزون', icon: GitCompareArrows },
+      { id: 'maqam-branches', labelAr: 'فروع المقام', labelEn: 'Al Maqam Branches', icon: Building2, countKey: 'maqamBranches' },
+      { id: 'rg-branches', labelAr: 'فروع Rental Gate', labelEn: 'Rental Gate Branches', icon: Building2, countKey: 'rgBranches' },
+      { id: 'maqam-cars', labelAr: 'سيارات المقام', labelEn: 'Al Maqam Cars', icon: CarFront, countKey: 'maqamCars' },
+      { id: 'rg-cars', labelAr: 'سيارات Rental Gate', labelEn: 'Rental Gate Cars', icon: CarFront, countKey: 'rgCars' },
     ],
   },
   {
-    heading: 'المزامنة والسجل والاستعادة',
+    headingAr: 'المطابقة ومقارنة المخزون',
+    headingEn: 'Matching & Comparison',
     items: [
-      { id: 'sync-preview', label: 'معاينة التغييرات (Sync Preview)', icon: Eye },
-      { id: 'sync-history', label: 'سجل المزامنات والاستعادة', icon: History },
+      { id: 'branch-mapping', labelAr: 'مطابقة الفروع', labelEn: 'Branch Mapping', icon: Link2 },
+      { id: 'car-mapping', labelAr: 'مطابقة السيارات', labelEn: 'Car Mapping', icon: Link2 },
+      { id: 'inventory-comparison', labelAr: 'مقارنة المخزون', labelEn: 'Inventory Comparison', icon: GitCompareArrows },
     ],
   },
   {
-    heading: 'المصادقة والصحة والتشخيص',
+    headingAr: 'المزامنة والسجل والاستعادة',
+    headingEn: 'Sync Preview & Rollback',
     items: [
-      { id: 'api-health', label: 'صحة واجهات API والجدولة', icon: Activity },
-      { id: 'auth-settings', label: 'إعدادات المصادقة', icon: KeyRound },
-      { id: 'error-logs', label: 'سجل الأخطاء', icon: AlertOctagon, countKey: 'errors' },
-      { id: 'dev-diagnostics', label: 'تشخيص المطورين والإضافة', icon: Wrench },
+      { id: 'sync-preview', labelAr: 'معاينة التغييرات', labelEn: 'Sync Preview', icon: Eye },
+      { id: 'sync-history', labelAr: 'سجل المزامنات والاستعادة', labelEn: 'Sync History & Rollback', icon: History },
+    ],
+  },
+  {
+    headingAr: 'الصحة والمصادقة والتشخيص',
+    headingEn: 'Health, Auth & Diagnostics',
+    items: [
+      { id: 'api-health', labelAr: 'صحة API والجدولة', labelEn: 'API Health & Cron', icon: Activity },
+      { id: 'auth-settings', labelAr: 'إعدادات المصادقة', labelEn: 'Auth Settings', icon: KeyRound },
+      { id: 'error-logs', labelAr: 'سجل الأخطاء', labelEn: 'Error Logs', icon: AlertOctagon, countKey: 'errors' },
+      { id: 'dev-diagnostics', labelAr: 'تشخيص المطورين والإضافة', labelEn: 'Developer Diagnostics', icon: Wrench },
     ],
   },
 ];
@@ -95,25 +136,27 @@ export function Sidebar({
   onSelectTab,
   user,
   storageMode,
+  lang,
   counts,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
+  const isEn = lang === 'en';
   const navContent = (
     <div className="flex h-full flex-col bg-slate-900 text-slate-100">
       <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
         <div>
           <div className="text-sm font-bold tracking-tight text-white">
-            تكامل المقام ↔ Rental Gate
+            {isEn ? 'Al Maqam ↔ Rental Gate' : 'تكامل المقام ↔ Rental Gate'}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-400">
-            Al Maqam ↔ Rental Gate Integration
+            Zero-Config Inventory Sync Platform
           </div>
         </div>
         <button
           type="button"
           onClick={onCloseMobile}
-          aria-label="إغلاق القائمة"
+          aria-label={isEn ? 'Close menu' : 'إغلاق القائمة'}
           className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white lg:hidden"
         >
           <X className="h-5 w-5" />
@@ -127,16 +170,16 @@ export function Sidebar({
           {user.email}
         </div>
         <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
-          <span>{storageMode === 'supabase' ? 'Supabase RLS' : 'بيئة محلية / Vercel'}</span>
+          <span>{storageMode === 'supabase' ? 'Supabase RLS' : isEn ? 'Local / Vercel Ready' : 'بيئة محلية / Vercel'}</span>
           <span className="font-mono text-teal-400">Cron 15m</span>
         </div>
       </div>
 
-      <nav className="flex-1 space-y-4 overflow-y-auto px-3 py-3" aria-label="أقسام النظام الأربعة عشر">
+      <nav className="flex-1 space-y-4 overflow-y-auto px-3 py-3" aria-label={isEn ? '19 Platform Sections' : 'أقسام النظام التسعة عشر'}>
         {NAV_GROUPS.map((group) => (
-          <div key={group.heading}>
+          <div key={group.headingEn}>
             <div className="px-3 pb-1.5 text-[11px] font-semibold text-slate-500">
-              {group.heading}
+              {isEn ? group.headingEn : group.headingAr}
             </div>
             <div className="space-y-0.5">
               {group.items.map((item) => {
@@ -152,7 +195,9 @@ export function Sidebar({
                       onCloseMobile();
                     }}
                     aria-current={active ? 'page' : undefined}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-right text-xs font-medium transition-colors ${
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
+                      isEn ? 'text-left' : 'text-right'
+                    } ${
                       active
                         ? 'bg-teal-700 text-white'
                         : 'text-slate-300 hover:bg-slate-800 hover:text-white'
@@ -160,7 +205,7 @@ export function Sidebar({
                   >
                     <span className="flex min-w-0 items-center gap-2.5">
                       <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                      <span className="truncate">{item.label}</span>
+                      <span className="truncate">{isEn ? item.labelEn : item.labelAr}</span>
                     </span>
                     {badgeCount !== undefined && (
                       <span
@@ -184,8 +229,10 @@ export function Sidebar({
       </nav>
 
       <div className="border-t border-slate-800 px-5 py-3 text-[11px] text-slate-400">
-        <div>Vercel Backend + Supabase RLS + Chrome MV3</div>
-        <div className="mt-0.5 text-slate-500">مصادقة الخادم معزولة عن المتصفح</div>
+        <div>Vercel Auto-Deploy + Supabase RLS</div>
+        <div className="mt-0.5 text-slate-500">
+          {isEn ? 'AES-256-GCM Server-Only Credentials' : 'تشفير AES-256-GCM معزول على الخادم'}
+        </div>
       </div>
     </div>
   );
@@ -199,12 +246,12 @@ export function Sidebar({
           className="fixed inset-0 z-50 flex lg:hidden"
           role="dialog"
           aria-modal="true"
-          aria-label="القائمة الرئيسية"
+          aria-label={isEn ? 'Main Navigation' : 'القائمة الرئيسية'}
         >
           <div className="w-[280px] max-w-[85vw] shrink-0 shadow-xl">{navContent}</div>
           <button
             type="button"
-            aria-label="إغلاق الخلفية"
+            aria-label={isEn ? 'Close backdrop' : 'إغلاق الخلفية'}
             onClick={onCloseMobile}
             className="flex-1 bg-slate-950/50"
           />
@@ -213,3 +260,4 @@ export function Sidebar({
     </>
   );
 }
+

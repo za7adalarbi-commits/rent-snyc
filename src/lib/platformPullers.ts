@@ -37,6 +37,9 @@ export interface PlatformPullOptions {
   branchesPath?: string | null;
   pageSize?: number;
   maxPages?: number;
+  pageParam?: string;
+  sizeParam?: string;
+  startPage?: number;
   timeoutMs?: number;
   maxRetries?: number;
   auth: ServerAuthConfig;
@@ -195,7 +198,12 @@ export function normalizeRawCarItem(
   const prov: Record<string, string> = {};
 
   const id = toStringOrNull(
-    pickFirstField(obj, ['carId', 'car_id', 'vehicleId', 'id', 'car.id', 'modelId'], prov, 'id')
+    pickFirstField(
+      obj,
+      ['carId', 'car_id', 'ccId', 'ccbId', 'vehicleId', 'id', 'car.id', 'modelId'],
+      prov,
+      'id'
+    )
   );
   const nameAr = toStringOrNull(
     pickFirstField(obj, ['nameAr', 'name_ar', 'carNameAr', 'arabicName', 'car.nameAr', 'name', 'carName', 'title'], prov, 'nameAr')
@@ -220,14 +228,28 @@ export function normalizeRawCarItem(
   const branchId = toStringOrNull(
     pickFirstField(obj, ['branchId', 'branch_id', 'branch.id', 'officeId', 'locationId'], prov, 'branchId')
   );
-  const branchName = toStringOrNull(
-    pickFirstField(obj, ['branchName', 'branch_name', 'branch.name', 'branch.nameAr', 'officeName'], prov, 'branchName')
+  const branchNameAr = toStringOrNull(
+    pickFirstField(
+      obj,
+      ['branchArabicName', 'branchNameAr', 'branch.nameAr', 'branchName', 'branch_name', 'branch.name', 'officeName'],
+      prov,
+      'branchName'
+    )
   );
+  const branchNameEn = toStringOrNull(
+    pickFirstField(obj, ['branchEnglishName', 'branchNameEn', 'branch.nameEn'], prov, 'branchNameEn')
+  );
+  const branchName = branchNameAr || branchNameEn;
   const companyId = toStringOrNull(
     pickFirstField(obj, ['companyId', 'company_id', 'company.id', 'vendorId', 'vendor.id'], prov, 'companyId')
   );
   const companyName = toStringOrNull(
-    pickFirstField(obj, ['companyName', 'company_name', 'company.name', 'vendorName', 'vendor.name'], prov, 'companyName')
+    pickFirstField(
+      obj,
+      ['companyArabicName', 'companyName', 'company_name', 'companyEnglishName', 'company.name', 'vendorName', 'vendor.name'],
+      prov,
+      'companyName'
+    )
   );
   const category = toStringOrNull(
     pickFirstField(obj, ['category', 'categoryName', 'category.name', 'carCategory', 'class'], prov, 'category')
@@ -235,13 +257,31 @@ export function normalizeRawCarItem(
   const currentStock = toNumberOrNull(
     pickFirstField(
       obj,
-      ['availableCount', 'available_count', 'availableCars', 'quantity', 'stock', 'count', 'availabilityCount'],
+      [
+        'availableCount',
+        'available_count',
+        'availableCars',
+        'numberOfCars',
+        'quantity',
+        'stock',
+        'count',
+        'availabilityCount',
+      ],
       prov,
       'currentStock'
     )
   );
   const updatedAt = toStringOrNull(
-    pickFirstField(obj, ['updatedAt', 'updated_at', 'lastModifiedDate', 'modifiedAt'], prov, 'updatedAt')
+    pickFirstField(obj, ['updatedAt', 'updated_at', 'updateDate', 'lastModifiedDate', 'modifiedAt'], prov, 'updatedAt')
+  );
+
+  const companyCarBranchId = toStringOrNull(
+    pickFirstField(
+      obj,
+      ['ccbId', 'companyCarBranchId', 'company_car_branch_id', 'companyCarBranch.id', 'carBranchId', 'car_branch_id'],
+      prov,
+      'companyCarBranchId'
+    )
   );
 
   const car: CarRecord = {
@@ -250,6 +290,7 @@ export function normalizeRawCarItem(
     platform: service,
     branchId,
     branchName,
+    companyCarBranchId,
     companyId,
     companyName,
     brand,
@@ -264,7 +305,7 @@ export function normalizeRawCarItem(
     seats: toNumberOrNull(pickFirstField(obj, ['seats', 'seatsCount', 'passengers', 'numberOfSeats'], prov, 'seats')),
     doors: toNumberOrNull(pickFirstField(obj, ['doors', 'doorsCount', 'numberOfDoors'], prov, 'doors')),
     color: toStringOrNull(pickFirstField(obj, ['color', 'colorName', 'exteriorColor'], prov, 'color')),
-    plateNumber: toStringOrNull(pickFirstField(obj, ['plateNumber', 'plate_number', 'licensePlate'], prov, 'plateNumber')),
+    plateNumber: toStringOrNull(pickFirstField(obj, ['plateNumber', 'plate_number', 'licensePlate', 'companyCarCode'], prov, 'plateNumber')),
     dailyPrice: toNumberOrNull(pickFirstField(obj, ['dailyPrice', 'daily_price', 'pricePerDay', 'rateDaily', 'price'], prov, 'dailyPrice')),
     weeklyPrice: toNumberOrNull(pickFirstField(obj, ['weeklyPrice', 'weekly_price', 'pricePerWeek', 'rateWeekly'], prov, 'weeklyPrice')),
     monthlyPrice: toNumberOrNull(pickFirstField(obj, ['monthlyPrice', 'monthly_price', 'pricePerMonth', 'rateMonthly'], prov, 'monthlyPrice')),
@@ -274,9 +315,9 @@ export function normalizeRawCarItem(
         | string
         | null) ?? (currentStock !== null ? currentStock > 0 : null),
     currentStock,
-    description: toStringOrNull(pickFirstField(obj, ['description', 'descriptionAr', 'notes'], prov, 'description')),
+    description: toStringOrNull(pickFirstField(obj, ['description', 'descriptionAr', 'notesAr', 'notes'], prov, 'description')),
     images: toStringArray(pickFirstField(obj, ['images', 'photos', 'gallery'], prov, 'images')),
-    activeStatus: toStringOrNull(pickFirstField(obj, ['status', 'active', 'isActive', 'state'], prov, 'activeStatus')),
+    activeStatus: toStringOrNull(pickFirstField(obj, ['companyCarStatus', 'status', 'active', 'isActive', 'state'], prov, 'activeStatus')),
     fieldProvenance: prov,
     rawPayload: sanitizeRawObject(obj),
     dataSource: 'live_api',
@@ -290,11 +331,17 @@ export function normalizeRawCarItem(
       id: branchId,
       name: branchName,
       platform: service,
-      nameAr: branchName,
-      nameEn: toStringOrNull(getNestedValue(obj, 'branch.nameEn')),
-      city: toStringOrNull(getNestedValue(obj, 'branch.city') ?? getNestedValue(obj, 'city')),
-      address: toStringOrNull(getNestedValue(obj, 'branch.address')),
-      status: toStringOrNull(getNestedValue(obj, 'branch.status')),
+      nameAr: branchNameAr || branchName,
+      nameEn: branchNameEn,
+      city: toStringOrNull(
+        getNestedValue(obj, 'cityArabicName') ??
+          getNestedValue(obj, 'cityName') ??
+          getNestedValue(obj, 'cityEnglishName') ??
+          getNestedValue(obj, 'branch.city') ??
+          getNestedValue(obj, 'city')
+      ),
+      address: toStringOrNull(getNestedValue(obj, 'address') ?? getNestedValue(obj, 'branch.address')),
+      status: toStringOrNull(getNestedValue(obj, 'branchStatus') ?? getNestedValue(obj, 'branch.status')),
       companyId,
       companyName,
       dataSource: 'live_api',
@@ -326,6 +373,9 @@ async function fetchPaginatedGet(options: {
   path: string;
   pageSize: number;
   maxPages: number;
+  pageParam: string;
+  sizeParam: string;
+  startPage: number;
   timeoutMs: number;
   maxRetries: number;
   auth: ServerAuthConfig;
@@ -360,13 +410,14 @@ async function fetchPaginatedGet(options: {
   let totalPagesReported: number | null = null;
   let firstValidatedUrl: string | null = null;
 
-  for (let page = 0; page < options.maxPages; page++) {
+  for (let i = 0; i < options.maxPages; i++) {
+    const page = options.startPage + i;
     const built = buildValidatedApiUrl({
       service: options.service,
       baseUrl: options.baseUrl,
       method: 'GET',
       endpointPath: options.path,
-      queryParams: { page, size: options.pageSize },
+      queryParams: { [options.pageParam]: page, [options.sizeParam]: options.pageSize },
     });
 
     if (!built.ok) {
@@ -520,6 +571,9 @@ export async function pullPlatformCatalogReadOnly(
   const fetchImpl = options.fetchImpl ?? fetch;
   const pageSize = Math.max(10, Math.min(200, options.pageSize ?? (options.service === 'maqam' ? 50 : 20)));
   const maxPages = Math.max(1, Math.min(100, options.maxPages ?? 50));
+  const pageParam = (options.pageParam || 'page').trim() || 'page';
+  const sizeParam = (options.sizeParam || 'size').trim() || 'size';
+  const startPage = Math.max(0, Math.min(1, options.startPage ?? 0));
   const timeoutMs = Math.max(2000, Math.min(20000, options.timeoutMs ?? 9000));
   const maxRetries = Math.max(0, Math.min(2, options.maxRetries ?? 2));
 
@@ -529,6 +583,9 @@ export async function pullPlatformCatalogReadOnly(
     path: options.carsPath,
     pageSize,
     maxPages,
+    pageParam,
+    sizeParam,
+    startPage,
     timeoutMs,
     maxRetries,
     auth: options.auth,
@@ -575,7 +632,7 @@ export async function pullPlatformCatalogReadOnly(
   let branchesSource: PlatformPullResult['branchesSource'] =
     finalBranches.length > 0 ? 'derived_from_cars' : 'none';
 
-  // If a dedicated verified branches endpoint was explicitly configured, pull all its pages too
+  // If a dedicated verified branches endpoint was explicitly configured or discovered, pull all its pages too
   if (options.branchesPath && options.branchesPath.trim()) {
     const branchOutcome = await fetchPaginatedGet({
       service: options.service,
@@ -583,6 +640,9 @@ export async function pullPlatformCatalogReadOnly(
       path: options.branchesPath.trim(),
       pageSize,
       maxPages,
+      pageParam,
+      sizeParam,
+      startPage,
       timeoutMs,
       maxRetries,
       auth: options.auth,

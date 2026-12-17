@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Menu, RefreshCw } from 'lucide-react';
+import { Globe, Menu, RefreshCw } from 'lucide-react';
 import {
   SyncExecutionGuard,
   computeDryRunPlan,
@@ -9,7 +9,9 @@ import {
   verifyReadBackCount,
 } from '@/core/syncEngine';
 import type {
+  DiscoveryWorkflowRun,
   InventoryRecord,
+  LanguageCode,
   PlatformAuthStatusSnapshot,
   PlatformId,
   PreFlightTestResult,
@@ -20,6 +22,11 @@ import type { AccountUser, CloudUserSettings, CloudWorkspaceSnapshot } from '@/l
 import { AuthGate } from './AuthGate';
 import { Sidebar, type NavTab } from './Sidebar';
 import { DashboardView } from './DashboardView';
+import { IntegrationCenterView } from './IntegrationCenterView';
+import { CredentialsManagerView } from './CredentialsManagerView';
+import { ApiExplorerView } from './ApiExplorerView';
+import { AutoDiscoveryView } from './AutoDiscoveryView';
+import { DeploymentCenterView } from './DeploymentCenterView';
 import { PlatformBranchesView } from './PlatformBranchesView';
 import { PlatformCarsView } from './PlatformCarsView';
 import { BranchMatchingView } from './BranchMatchingView';
@@ -33,21 +40,26 @@ import { AccountSettingsView, type PlatformTestOutcome } from './AccountSettings
 import { DevicesView } from './DevicesView';
 import { TestsAndExtensionView } from './TestsAndExtensionView';
 
-const TAB_TITLES: Record<NavTab, string> = {
-  dashboard: 'لوحة التحكم (Dashboard)',
-  'maqam-branches': 'فروع المقام (Al Maqam Branches)',
-  'rg-branches': 'فروع Rental Gate (Rental Gate Branches)',
-  'maqam-cars': 'سيارات المقام (Al Maqam Cars)',
-  'rg-cars': 'سيارات Rental Gate (Rental Gate Cars)',
-  'branch-mapping': 'مطابقة الفروع (Branch Mapping)',
-  'car-mapping': 'مطابقة السيارات (Car Mapping)',
-  'inventory-comparison': 'مقارنة المخزون (Inventory Comparison)',
-  'sync-preview': 'معاينة التغييرات (Sync Preview)',
-  'sync-history': 'سجل المزامنات والاستعادة (Sync History & Rollback)',
-  'api-health': 'صحة واجهات API والجدولة الخلفية (API Health)',
-  'auth-settings': 'إعدادات المصادقة المستقلة (Authentication Settings)',
-  'error-logs': 'سجل الأخطاء المنقّح (Error Logs)',
-  'dev-diagnostics': 'تشخيص المطورين والإضافة (Developer Diagnostics)',
+const TAB_TITLES: Record<NavTab, { ar: string; en: string }> = {
+  dashboard: { ar: 'لوحة التحكم (Dashboard)', en: 'Dashboard' },
+  'integration-center': { ar: 'مركز التكامل ومعالج الربط (Integration Center)', en: 'Integration Center & Wizard' },
+  'credentials-manager': { ar: 'خزنة المفاتيح المشفرة (Credentials Manager)', en: 'Encrypted Credentials Manager' },
+  'api-explorer': { ar: 'مستكشف واجهات API — قراءة فقط (API Explorer)', en: 'Read-Only API Explorer' },
+  'auto-discovery': { ar: 'الاكتشاف والسحب التلقائي (Automatic Discovery)', en: 'Automatic Discovery & Import' },
+  'deployment-center': { ar: 'مركز النشر التلقائي (Deployment Center)', en: 'GitHub–Vercel Deployment Center' },
+  'maqam-branches': { ar: 'فروع المقام (Al Maqam Branches)', en: 'Al Maqam Branches' },
+  'rg-branches': { ar: 'فروع Rental Gate (Rental Gate Branches)', en: 'Rental Gate Branches' },
+  'maqam-cars': { ar: 'سيارات المقام (Al Maqam Cars)', en: 'Al Maqam Cars' },
+  'rg-cars': { ar: 'سيارات Rental Gate (Rental Gate Cars)', en: 'Rental Gate Cars' },
+  'branch-mapping': { ar: 'مطابقة الفروع (Branch Mapping)', en: 'Branch Mapping' },
+  'car-mapping': { ar: 'مطابقة السيارات (Car Mapping)', en: 'Car Mapping' },
+  'inventory-comparison': { ar: 'مقارنة المخزون (Inventory Comparison)', en: 'Inventory Comparison' },
+  'sync-preview': { ar: 'معاينة التغييرات (Sync Preview)', en: 'Sync Preview' },
+  'sync-history': { ar: 'سجل المزامنات والاستعادة (Sync History & Rollback)', en: 'Sync History & Rollback' },
+  'api-health': { ar: 'صحة واجهات API والجدولة الخلفية (API Health)', en: 'API Health & Background Cron' },
+  'auth-settings': { ar: 'إعدادات المصادقة المستقلة (Authentication Settings)', en: 'Authentication Settings' },
+  'error-logs': { ar: 'سجل الأخطاء المنقّح (Error Logs)', en: 'Redacted Error Logs' },
+  'dev-diagnostics': { ar: 'تشخيص المطورين والإضافة (Developer Diagnostics)', en: 'Developer Diagnostics & Extension' },
 };
 
 const INITIAL_TESTS: PreFlightTestResult[] = [
@@ -71,10 +83,12 @@ export function VercelDashboardApp() {
   const [workspace, setWorkspace] = useState<CloudWorkspaceSnapshot | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [lang, setLang] = useState<LanguageCode>('ar');
   const [devSubTab, setDevSubTab] = useState<'api-probe' | 'devices' | 'tests'>('api-probe');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isRunningCron, setIsRunningCron] = useState(false);
+  const [isDiscovering, setIsDiscovering] = useState(false);
   const [pullingService, setPullingService] = useState<PlatformId | null>(null);
   const [pullFeedback, setPullFeedback] = useState<
     Record<PlatformId, { ok: boolean; message: string; httpStatus?: number; pagesFetched?: number } | null>
@@ -255,6 +269,85 @@ export function VercelDashboardApp() {
       return { ok: Boolean(json.ok), error: json.error, status: json.status };
     },
     [sessionToken, fetchWorkspace]
+  );
+
+  // Phase 12-13: Zero-Config 10-Step Discovery & Auto-Import Workflow
+  const handleRunZeroConfigDiscovery = useCallback(
+    async (payload: {
+      service: PlatformId;
+      baseUrl?: string;
+      readPath?: string;
+      branchesPath?: string;
+      openApiPath?: string;
+      pageSize?: number;
+      authScheme?: string;
+      token?: string;
+      cookie?: string;
+      customHeaderName?: string;
+      rgUpdatePath?: string;
+      rgUpdateMethod?: 'PATCH' | 'PUT' | 'POST';
+      rgUpdatePayloadTemplate?: string;
+      rgDocsConfirmed?: boolean;
+    }): Promise<{ ok: boolean; run?: DiscoveryWorkflowRun; error?: string }> => {
+      if (!sessionToken) return { ok: false, error: 'يجب تسجيل الدخول أولاً.' };
+      setIsDiscovering(true);
+      try {
+        const res = await fetch('/api/integration/discover', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        const json = await res.json();
+        if (json.workspace) {
+          setWorkspace(json.workspace as CloudWorkspaceSnapshot);
+        }
+        const label = payload.service === 'maqam' ? 'المقام' : 'Rental Gate';
+        if (json.ok && json.run) {
+          showToast(
+            'success',
+            `اكتمل الاكتشاف والسحب التلقائي لمنصة ${label}: ${json.run.branchesPulled} فرع · ${json.run.carsPulled} سيارة · ${json.run.endpointsDiscovered} مسار.`
+          );
+          return { ok: true, run: json.run as DiscoveryWorkflowRun };
+        }
+        const errMsg =
+          json.error ||
+          json.run?.summary ||
+          `توقف الاكتشاف الحي لمنصة ${label} بانتظار بيانات مصادقة صالحة (لم تُحذف البيانات السابقة).`;
+        showToast('info', errMsg);
+        return { ok: false, run: json.run as DiscoveryWorkflowRun | undefined, error: errMsg };
+      } catch {
+        const msg = 'تعذر الاتصال بخدمة الاكتشاف التلقائي على الخادم.';
+        showToast('error', msg);
+        return { ok: false, error: msg };
+      } finally {
+        setIsDiscovering(false);
+      }
+    },
+    [sessionToken, showToast]
+  );
+
+  // Phase 12-13: Read-Only API Explorer (GET only)
+  const handleRunExplorer = useCallback(
+    async (payload: { service: PlatformId; rawInput: string; executeLive: boolean }) => {
+      if (!sessionToken) return { ok: false, error: 'يجب تسجيل الدخول أولاً.' };
+      try {
+        const res = await fetch('/api/integration/explorer', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        return await res.json();
+      } catch {
+        return { ok: false, error: 'تعذر الاتصال بمستكشف API على الخادم.' };
+      }
+    },
+    [sessionToken]
   );
 
   // Phase 7: Manual Backend Sync + Start/Pause Scheduler
@@ -877,17 +970,22 @@ export function VercelDashboardApp() {
   }
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900">
+    <div
+      dir={lang === 'en' ? 'ltr' : 'rtl'}
+      className="flex min-h-screen bg-slate-50 text-slate-900"
+    >
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         user={workspace.user}
         storageMode={workspace.storageMode}
+        lang={lang}
         counts={{
           maqamBranches: workspace.maqamBranches.length,
           rgBranches: workspace.rgBranches.length,
           maqamCars: workspace.maqamCars.length,
           rgCars: workspace.rgCars.length,
+          discoveredEndpoints: workspace.discoveredEndpoints?.length ?? 0,
           errors: workspace.errorLogs.length,
         }}
         mobileOpen={mobileOpen}
@@ -900,31 +998,40 @@ export function VercelDashboardApp() {
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              aria-label="فتح القائمة"
+              aria-label={lang === 'en' ? 'Open navigation menu' : 'فتح القائمة'}
               className="rounded-md p-1.5 text-slate-700 hover:bg-slate-100 lg:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
             <h1 className="truncate text-base font-bold text-slate-900">
-              {TAB_TITLES[activeTab]}
+              {lang === 'en' ? TAB_TITLES[activeTab].en : TAB_TITLES[activeTab].ar}
             </h1>
           </div>
 
-          <div className="flex shrink-0 items-center gap-3 text-xs">
-            <span className="hidden text-slate-500 sm:inline">
+          <div className="flex shrink-0 items-center gap-2.5 text-xs">
+            <span className="hidden text-slate-500 md:inline">
               {workspace.storageMode === 'supabase'
                 ? 'Supabase RLS · Cron 15m'
-                : 'Vercel Ready · Cron 15m'}
+                : 'Vercel Auto-Deploy · Cron 15m'}
             </span>
+            <button
+              type="button"
+              onClick={() => setLang((prev) => (prev === 'ar' ? 'en' : 'ar'))}
+              aria-label="تبديل لغة الواجهة"
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Globe className="h-3.5 w-3.5 text-teal-700" />
+              <span>{lang === 'ar' ? 'EN' : 'AR'}</span>
+            </button>
             <button
               type="button"
               onClick={() => void fetchWorkspace(sessionToken)}
               disabled={loadingWorkspace}
-              aria-label="تحديث البيانات"
+              aria-label={lang === 'en' ? 'Refresh workspace' : 'تحديث البيانات'}
               className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingWorkspace ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">تحديث</span>
+              <span className="hidden sm:inline">{lang === 'en' ? 'Refresh' : 'تحديث'}</span>
             </button>
           </div>
         </header>
@@ -947,7 +1054,7 @@ export function VercelDashboardApp() {
                 onClick={() => setBanner(null)}
                 className="shrink-0 text-xs font-semibold opacity-70 hover:opacity-100"
               >
-                إغلاق
+                {lang === 'en' ? 'Dismiss' : 'إغلاق'}
               </button>
             </div>
           )}
@@ -960,6 +1067,41 @@ export function VercelDashboardApp() {
               onRefreshWorkspace={() => fetchWorkspace(sessionToken)}
               onNavigate={setActiveTab}
             />
+          )}
+
+          {activeTab === 'integration-center' && (
+            <IntegrationCenterView
+              workspace={workspace}
+              lang={lang}
+              isDiscovering={isDiscovering}
+              onRunZeroConfigDiscovery={handleRunZeroConfigDiscovery}
+              onSaveSettings={handleSaveSettings}
+            />
+          )}
+
+          {activeTab === 'credentials-manager' && (
+            <CredentialsManagerView
+              workspace={workspace}
+              lang={lang}
+              onUpdatePlatformAuth={handleUpdatePlatformAuth}
+            />
+          )}
+
+          {activeTab === 'api-explorer' && (
+            <ApiExplorerView lang={lang} onRunExplorer={handleRunExplorer} />
+          )}
+
+          {activeTab === 'auto-discovery' && (
+            <AutoDiscoveryView
+              workspace={workspace}
+              lang={lang}
+              isDiscovering={isDiscovering}
+              onRunDiscoveryForPlatform={(service) => handleRunZeroConfigDiscovery({ service })}
+            />
+          )}
+
+          {activeTab === 'deployment-center' && (
+            <DeploymentCenterView sessionToken={sessionToken} lang={lang} />
           )}
 
           {activeTab === 'maqam-branches' && (

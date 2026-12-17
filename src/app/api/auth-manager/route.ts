@@ -6,6 +6,7 @@ import {
 } from '@/lib/serverStore';
 import {
   getAllPlatformAuthStatuses,
+  persistEncryptedCredentialsToSupabase,
   recordPlatformAuthOutcome,
   resolveEffectivePlatformAuth,
   setRuntimePlatformCredentials,
@@ -13,6 +14,7 @@ import {
 } from '@/lib/authManager';
 import { runSafeSourceDiagnostic } from '@/core/diagnosticProbe';
 import { PLATFORM_PROFILES } from '@/core/urlBuilder';
+import { checkRateLimit } from '@/lib/rateLimit';
 import type { PlatformId } from '@/core/types';
 
 /**
@@ -71,10 +73,18 @@ export async function POST(req: Request) {
     );
   }
 
+  const rl = checkRateLimit(`auth-mgr:${auth.user.id}`, 20, 60_000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, error: `تم تجاوز حد المحاولات مؤقتاً. انتظر ${rl.retryAfterSeconds} ثانية.` },
+      { status: 429 }
+    );
+  }
+
   try {
     let status = getAllPlatformAuthStatuses(auth.user.id)[service];
 
-    // Apply credential update only when fields are provided (not pure test-only calls)
+    // Apply encrypted credential update (AES-256-GCM) in memory AND Supabase when configured
     if (
       body.clearSecrets ||
       body.authScheme !== undefined ||
@@ -89,6 +99,12 @@ export async function POST(req: Request) {
         customHeaderName: body.customHeaderName,
         clearSecrets: Boolean(body.clearSecrets),
       });
+      await persistEncryptedCredentialsToSupabase(
+        auth.user.id,
+        auth.accessToken,
+        service,
+        Boolean(body.clearSecrets)
+      );
     }
 
     let testReport = null;

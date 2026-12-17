@@ -176,13 +176,39 @@ export function AuthGate({ storageMode, onAuthenticated }: AuthGateProps) {
                   ? 'إنشاء الحساب والدخول إلى لوحة التحكم'
                   : 'تسجيل الدخول'}
             </button>
+
+            <button
+              type="button"
+              disabled={loading}
+              onClick={async () => {
+                setError(null);
+                setInfo(null);
+                setLoading(true);
+                try {
+                  const res = await fetch('/api/auth/preview', { method: 'POST' });
+                  const json = await res.json();
+                  if (!res.ok || !json.ok || !json.sessionToken) {
+                    setError('تعذر فتح جلسة المعاينة.');
+                    return;
+                  }
+                  onAuthenticated(json.user, json.sessionToken);
+                } catch {
+                  setError('تعذر الاتصال بالخادم لفتح جلسة المعاينة.');
+                } finally {
+                  setLoading(false);
+                }
+              }}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50"
+            >
+              معاينة لوحة التحكم فوراً (وضع Sandbox معزول بدون مساس بـ Supabase)
+            </button>
           </form>
 
           <div className="mt-5 border-t border-slate-100 pt-4 text-xs leading-relaxed text-slate-600">
             <div className="flex items-start gap-2">
               <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-teal-700" aria-hidden="true" />
               <div>
-                <strong>حماية التوكنات:</strong> لا تُرسل توكنات المقام أو Rental Gate إلى Vercel أو قاعدة البيانات إطلاقاً، وتبقى محفوظة محلياً داخل إضافة Chrome على كل جهاز.
+                <strong>حماية المفاتيح والتشفير:</strong> تُشفّر مفاتيح API وجلسات المنصتين على الخادم بخوارزمية AES-256-GCM ولا تُعرض القيم الخام في المتصفح أو السجلات مطلقاً.
                 <div className="mt-1 text-slate-500">
                   مصدر المصادقة الحالي:{' '}
                   {storageMode === 'supabase'

@@ -1,4 +1,15 @@
-export type AuthScheme = 'bearer' | 'token' | 'x-api-key' | 'custom' | 'cookie' | 'unverified';
+export type AuthScheme =
+  | 'bearer'
+  | 'basic'
+  | 'token'
+  | 'x-api-key'
+  | 'custom'
+  | 'cookie'
+  | 'oauth'
+  | 'raw-authorization'
+  | 'unverified';
+
+export type LanguageCode = 'ar' | 'en';
 
 export type ConnectionState = 'unconfigured' | 'testing' | 'connected' | 'expired' | 'error';
 
@@ -91,6 +102,7 @@ export interface CarRecord {
   platform?: PlatformId;
   branchId?: string | null;
   branchName?: string | null;
+  companyCarBranchId?: string | null; // e.g., Rental Gate PATCH /company-car-branches/{id}/edit-stock record ID
   companyId?: string | null;
   companyName?: string | null;
   brand?: string | null;
@@ -227,8 +239,12 @@ export interface InventoryComparisonRow {
 
 export interface SyncAuditChange {
   id: string;
+  operationId?: string;
   runId: string;
   recordedAt: string;
+  platform?: PlatformId;
+  recordId?: string | null;
+  userId?: string | null;
   branchId: string;
   branchName: string;
   carId: string;
@@ -237,6 +253,9 @@ export interface SyncAuditChange {
   newValue: number;
   rolledBack: boolean;
   rolledBackAt: string | null;
+  externalRestored?: boolean;
+  externalRollbackVerified?: boolean;
+  externalRollbackNote?: string | null;
   mode: OperationMode;
   verifiedByReadBack: boolean;
 }
@@ -262,7 +281,9 @@ export interface PlatformAuthStatusSnapshot {
   label: string;
   baseUrl: string;
   configured: boolean;
-  credentialSource: 'env' | 'runtime_memory' | 'none';
+  credentialSource: 'env' | 'encrypted_vault' | 'runtime_memory' | 'none';
+  encryptedAtRest?: boolean;
+  encryptionAlgorithm?: 'AES-256-GCM' | 'none';
   authScheme: AuthScheme;
   customHeaderName: string | null;
   tokenHintMasked: string;
@@ -274,6 +295,115 @@ export interface PlatformAuthStatusSnapshot {
   lastHttpStatus: number | null;
   lastCheckedAt: string | null;
   lastError: string | null;
+}
+
+export type DiscoveryResourceType =
+  | 'branches'
+  | 'companies'
+  | 'cars'
+  | 'car_details'
+  | 'inventory'
+  | 'availability'
+  | 'openapi';
+
+export interface DiscoveredEndpointRecord {
+  id: string;
+  service: PlatformId;
+  resourceType: DiscoveryResourceType;
+  method: 'GET';
+  baseUrl: string;
+  path: string;
+  validatedUrl: string | null;
+  queryParams: Record<string, string>;
+  paginationParams: {
+    pageParam: string;
+    sizeParam: string;
+    format: string;
+    totalPages: number | null;
+  };
+  status: 'verified' | 'auth_required' | 'not_found' | 'failed';
+  httpStatus: number | null;
+  recordsSampled: number;
+  sampleFields: string[];
+  source: 'verified_registry' | 'openapi_spec' | 'user_input' | 'derived';
+  reason: string;
+  checkedAt: string;
+}
+
+export interface DiscoveryWorkflowStep {
+  stepNumber: number;
+  key: string;
+  titleAr: string;
+  titleEn: string;
+  status: 'pending' | 'running' | 'completed' | 'warning' | 'failed' | 'skipped';
+  detail: string;
+  completedAt: string | null;
+}
+
+export interface DiscoveryWorkflowRun {
+  runId: string;
+  service: PlatformId;
+  startedAt: string;
+  finishedAt: string | null;
+  overallStatus: 'running' | 'completed' | 'partial' | 'auth_required' | 'failed';
+  steps: DiscoveryWorkflowStep[];
+  endpointsDiscovered: DiscoveredEndpointRecord[];
+  branchesImported: number;
+  carsImported: number;
+  pagesRetrieved: number;
+  autoMatchedBranches: number;
+  autoMatchedCars: number;
+  preservedExistingData: boolean;
+  missingRequirements: string[];
+}
+
+export interface DeploymentCommitInfo {
+  sha: string;
+  shortSha: string;
+  message: string;
+  branch: string;
+  author: string;
+  committedAt: string;
+}
+
+export interface DeploymentRecord {
+  id: string;
+  environment: 'production' | 'preview' | 'local';
+  status: 'READY' | 'BUILDING' | 'ERROR' | 'QUEUED' | 'CANCELED' | 'UNCONFIGURED';
+  branch: string;
+  commitSha: string;
+  commitMessage: string;
+  url: string | null;
+  createdAt: string;
+  buildError: string | null;
+  source: 'vercel_api' | 'github_api' | 'runtime_env' | 'git_local';
+}
+
+export interface DeploymentCenterStatus {
+  githubConnected: boolean;
+  vercelConnected: boolean;
+  autoDeployEnabled: boolean;
+  repository: string | null;
+  productionBranch: string;
+  previewDeploymentsEnabled: boolean;
+  ciWorkflowPath: string;
+  lastCommit: DeploymentCommitInfo | null;
+  lastDeployment: DeploymentRecord | null;
+  deployments: DeploymentRecord[];
+  buildCheckNote: string;
+  checkedAt: string;
+}
+
+export interface BackupSnapshotRecord {
+  id: string;
+  createdAt: string;
+  reason: string;
+  maqamBranchesCount: number;
+  rgBranchesCount: number;
+  maqamCarsCount: number;
+  rgCarsCount: number;
+  branchMappingsCount: number;
+  carMappingsCount: number;
 }
 
 export interface ApiHealthSnapshot {

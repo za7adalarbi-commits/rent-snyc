@@ -6,6 +6,7 @@ import {
   authenticateBearerRequest,
   getWorkspaceForUser,
   listLocalWorkspaceUserIds,
+  persistPullResultToSupabase,
   releaseWorkspaceSyncLock,
   updateSyncCheckpoint,
 } from '@/lib/serverStore';
@@ -55,7 +56,8 @@ async function handleCronSync(req: Request, trigger: 'cron' | 'manual') {
   }
 
   const startedAt = new Date().toISOString();
-  const lockOwner = `${trigger}-${Date.now()}`;
+  const jobId = `job-${crypto.randomUUID()}`;
+  const lockOwner = `${trigger}-${jobId}`;
 
   // Determine target scope(s)
   const targetUserId = userAuth ? userAuth.user.id : listLocalWorkspaceUserIds()[0] || '__global__';
@@ -126,6 +128,10 @@ async function handleCronSync(req: Request, trigger: 'cron' | 'manual') {
 
       applyPlatformPullResult(targetUserId, maqamPull);
       applyPlatformPullResult(targetUserId, rgPull);
+      await Promise.all([
+        persistPullResultToSupabase(targetUserId, userAuth.accessToken, maqamPull),
+        persistPullResultToSupabase(targetUserId, userAuth.accessToken, rgPull),
+      ]);
 
       const latestWs = await getWorkspaceForUser(userAuth.user, userAuth.accessToken);
       const incremental = filterIncrementalInventory(
@@ -162,6 +168,7 @@ async function handleCronSync(req: Request, trigger: 'cron' | 'manual') {
 
       return NextResponse.json({
         ok: bothLiveOk,
+        jobId,
         trigger,
         externalInventoryModified: false,
         syncMode: incremental.mode,

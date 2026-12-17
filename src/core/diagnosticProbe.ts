@@ -127,10 +127,12 @@ export function resolveServerOnlyAuthFromEnv(service: 'maqam' | 'rentalgate'): S
 
   const validSchemes: ReadonlySet<string> = new Set([
     'bearer',
+    'basic',
     'token',
     'x-api-key',
     'raw-authorization',
     'cookie',
+    'oauth',
     'custom',
     'none',
   ]);
@@ -199,10 +201,21 @@ export function buildSafeRequestHeaders(
   } else if (auth.token) {
     switch (auth.scheme) {
       case 'bearer':
+      case 'oauth':
         headers['Authorization'] = `Bearer ${auth.token}`;
-        redactedSummary['Authorization'] = 'Bearer [REDACTED]';
+        redactedSummary['Authorization'] =
+          auth.scheme === 'oauth' ? 'Bearer [OAUTH_REDACTED]' : 'Bearer [REDACTED]';
         credentialsAttached = true;
         break;
+      case 'basic': {
+        const encoded = auth.token.includes(':')
+          ? Buffer.from(auth.token, 'utf8').toString('base64')
+          : auth.token;
+        headers['Authorization'] = `Basic ${encoded}`;
+        redactedSummary['Authorization'] = 'Basic [REDACTED]';
+        credentialsAttached = true;
+        break;
+      }
       case 'token':
         headers['Authorization'] = `Token ${auth.token}`;
         redactedSummary['Authorization'] = 'Token [REDACTED]';

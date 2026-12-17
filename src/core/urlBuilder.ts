@@ -19,10 +19,12 @@ export type AuthScheme =
   | 'unverified'
   | 'none'
   | 'bearer'
+  | 'basic'
   | 'token'
   | 'x-api-key'
   | 'raw-authorization'
   | 'cookie'
+  | 'oauth'
   | 'custom';
 
 export type ErrorCategory =
@@ -131,6 +133,198 @@ export function splitAccidentalMethodAndPath(rawInput: string): ParsedMethodPath
     cleanPath,
     queryParams,
     hadLeadingOrTrailingSpaces,
+  };
+}
+
+export interface ParsedEndpointExtraction {
+  ok: boolean;
+  baseUrl: string;
+  path: string;
+  method: HttpMethod;
+  queryParams: Record<string, string>;
+  paginationParams: {
+    pageParam: string | null;
+    pageValue: string | null;
+    sizeParam: string | null;
+    sizeValue: string | null;
+  };
+  warnings: string[];
+  error: string | null;
+}
+
+/**
+ * Checks whether a hostname resolves syntactically to loopback, private, or cloud metadata ranges.
+ */
+export function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h === '169.254.169.254' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^127\./.test(h) || /^169\.254\./.test(h)) {
+    return true;
+  }
+  const m172 = h.match(/^172\.(\d+)\./);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+/**
+ * Phase 4: Automatic Endpoint Parser.
+ * Accepts either a full HTTPS URL, a "METHOD /path?query" string, or a relative path,
+ * and cleanly extracts Base URL, deduplicated Path, HTTP Method, Query Params, and Pagination Params.
+ */
+export function parseEndpointInput(
+  rawInput: string,
+  service: 'maqam' | 'rentalgate',
+  fallbackBaseUrl?: string
+): ParsedEndpointExtraction {
+  const profile = PLATFORM_PROFILES[service];
+  const defaultBase = (fallbackBaseUrl || profile.defaultBaseUrl).trim().replace(/\/+$/, '');
+  const warnings: string[] = [];
+  const raw = String(rawInput || '').trim();
+
+  if (!raw) {
+    return {
+      ok: false,
+      baseUrl: defaultBase,
+      path: '',
+      method: 'GET',
+      queryParams: {},
+      paginationParams: { pageParam: null, pageValue: null, sizeParam: null, sizeValue: null },
+      warnings,
+      error: 'الرابط أو المسار فارغ.',
+    };
+  }
+
+  let method: HttpMethod = 'GET';
+  let working = raw;
+  const methodMatch = working.match(/^(GET|POST|PUT|PATCH|DELETE)\s+(.+)$/i);
+  if (methodMatch) {
+    method = methodMatch[1].toUpperCase() as HttpMethod;
+    working = methodMatch[2].trim();
+    warnings.push(`تم فصل طريقة الطلب (${method}) تلقائياً عن المسار لمنع خطأ HTTP 400.`);
+  }
+
+  let baseUrl = defaultBase;
+  let path = working;
+  const queryParams: Record<string, string> = {};
+
+  if (/^https?:\/\//i.test(working)) {
+    try {
+      const parsed = new URL(working);
+      if (parsed.protocol !== 'https:') {
+        return {
+          ok: false,
+          baseUrl: defaultBase,
+          path: '',
+          method,
+          queryParams: {},
+          paginationParams: { pageParam: null, pageValue: null, sizeParam: null, sizeValue: null },
+          warnings,
+          error: 'يُسمح ببروتوكول HTTPS فقط.',
+        };
+      }
+      if (isPrivateOrLoopbackHost(parsed.hostname) || !profile.allowedHosts.has(parsed.hostname.toLowerCase())) {
+        return {
+          ok: false,
+          baseUrl: defaultBase,
+          path: '',
+          method,
+          queryParams: {},
+          paginationParams: { pageParam: null, pageValue: null, sizeParam: null, sizeValue: null },
+          warnings,
+          error: `النطاق (${parsed.hostname}) غير مصرح به لمنصة ${profile.labelAr}.`,
+        };
+      }
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments[0]?.toLowerCase() === 'api') {
+        let apiPrefixCount = 0;
+        while (segments[apiPrefixCount]?.toLowerCase() === 'api') {
+          apiPrefixCount++;
+        }
+        if (apiPrefixCount > 1) {
+          warnings.push('تمت إزالة تكرار /api/api من الرابط تلقائياً.');
+        }
+        baseUrl = `${parsed.origin}/api`;
+        path = '/' + segments.slice(apiPrefixCount).join('/');
+      } else {
+        baseUrl = parsed.origin;
+        path = parsed.pathname;
+      }
+      parsed.searchParams.forEach((v, k) => {
+        queryParams[k] = v;
+      });
+    } catch {
+      return {
+        ok: false,
+        baseUrl: defaultBase,
+        path: '',
+        method,
+        queryParams: {},
+        paginationParams: { pageParam: null, pageValue: null, sizeParam: null, sizeValue: null },
+        warnings,
+        error: 'تعذر تحليل الرابط المدخل باستخدام URL constructor.',
+      };
+    }
+  } else {
+    const qIndex = working.indexOf('?');
+    if (qIndex >= 0) {
+      path = working.slice(0, qIndex).trim();
+      new URLSearchParams(working.slice(qIndex + 1).trim()).forEach((v, k) => {
+        queryParams[k] = v;
+      });
+    }
+    if (path && !path.startsWith('/')) path = `/${path}`;
+    if (/^(\/api)+(\/|$)/i.test(path) && /\/api$/i.test(baseUrl)) {
+      path = path.replace(/^(\/api)+/i, '') || '/';
+      warnings.push('تم إزالة تكرار /api تلقائياً.');
+    }
+  }
+
+  const pageParam =
+    'page' in queryParams
+      ? 'page'
+      : 'pageNumber' in queryParams
+        ? 'pageNumber'
+        : 'offset' in queryParams
+          ? 'offset'
+          : null;
+  const sizeParam =
+    'size' in queryParams
+      ? 'size'
+      : 'limit' in queryParams
+        ? 'limit'
+        : 'per_page' in queryParams
+          ? 'per_page'
+          : 'pageSize' in queryParams
+            ? 'pageSize'
+            : null;
+
+  return {
+    ok: true,
+    baseUrl,
+    path: path || '/',
+    method,
+    queryParams,
+    paginationParams: {
+      pageParam,
+      pageValue: pageParam ? queryParams[pageParam] : null,
+      sizeParam,
+      sizeValue: sizeParam ? queryParams[sizeParam] : null,
+    },
+    warnings,
+    error: null,
   };
 }
 
@@ -374,11 +568,12 @@ export function buildValidatedApiUrl(input: BuildApiUrlInput): BuildApiUrlResult
 
   let rawEndpoint = trimmedEndpoint;
 
-  // Substitute template pathParams safely
+  // Substitute template pathParams safely (supports both {{param}} and {param} OpenAPI syntax)
   if (input.pathParams) {
     for (const [paramKey, paramVal] of Object.entries(input.pathParams)) {
-      const placeholderRegex = new RegExp(`\\{\\{\\s*${paramKey}\\s*\\}\\}`, 'g');
-      if (placeholderRegex.test(rawEndpoint)) {
+      const doubleBraceRegex = new RegExp(`\\{\\{\\s*${paramKey}\\s*\\}\\}`, 'g');
+      const singleBraceRegex = new RegExp(`\\{\\s*${paramKey}\\s*\\}`, 'g');
+      if (doubleBraceRegex.test(rawEndpoint) || singleBraceRegex.test(rawEndpoint)) {
         if (isEmptyOrNullishLiteral(paramVal)) {
           return {
             ok: false,
@@ -388,22 +583,22 @@ export function buildValidatedApiUrl(input: BuildApiUrlInput): BuildApiUrlResult
             error: `قيمة المعامل (${paramKey}) في مسار ${profile.labelAr} فارغة أو undefined.`,
           };
         }
-        rawEndpoint = rawEndpoint.replace(
-          placeholderRegex,
-          encodeURIComponent(String(paramVal).trim())
-        );
+        const encoded = encodeURIComponent(String(paramVal).trim());
+        rawEndpoint = rawEndpoint
+          .replace(doubleBraceRegex, encoded)
+          .replace(singleBraceRegex, encoded);
       }
     }
   }
 
-  // Reject any leftover unresolved {{placeholders}}
-  if (/\{\{[^}]+\}\}/.test(rawEndpoint)) {
+  // Reject any leftover unresolved {{placeholders}} or {placeholders}
+  if (/\{\{?[^}]+\}?\}/.test(rawEndpoint)) {
     return {
       ok: false,
       service: input.service,
       code: 'UNRESOLVED_PLACEHOLDER',
       endpoint: rawEndpoint,
-      error: `يحتوي مسار ${profile.labelAr} على متغير غير معبأ (${rawEndpoint.match(/\{\{[^}]+\}\}/)?.[0]}).`,
+      error: `يحتوي مسار ${profile.labelAr} على متغير غير معبأ (${rawEndpoint.match(/\{\{?[^}]+\}?\}/)?.[0]}).`,
     };
   }
 

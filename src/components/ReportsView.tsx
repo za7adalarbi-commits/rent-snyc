@@ -127,7 +127,12 @@ export function ReportsView({ state, onRollbackChange }: ReportsViewProps) {
                 {state.auditChanges.map((ch) => (
                   <tr key={ch.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
-                      {formatArDateTime(ch.recordedAt)}
+                      <div>{formatArDateTime(ch.recordedAt)}</div>
+                      {ch.operationId && (
+                        <div className="mt-0.5 text-[10px] text-slate-400" dir="ltr">
+                          {ch.operationId}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-slate-900">{ch.branchName}</td>
                     <td className="px-4 py-3 font-medium text-slate-900">{ch.carName}</td>
@@ -139,11 +144,25 @@ export function ReportsView({ state, onRollbackChange }: ReportsViewProps) {
                     </td>
                     <td className="px-4 py-3 text-xs">
                       {ch.rolledBack ? (
-                        <span className="font-semibold text-amber-700">
-                          تمت الاستعادة ({formatArDateTime(ch.rolledBackAt)})
-                        </span>
+                        <div>
+                          <span className="font-semibold text-amber-700">
+                            تمت الاستعادة ({formatArDateTime(ch.rolledBackAt)})
+                          </span>
+                          {ch.externalRollbackNote && (
+                            <div className="mt-0.5 text-[11px] text-slate-500">
+                              {ch.externalRollbackNote}
+                            </div>
+                          )}
+                        </div>
                       ) : (
-                        <span className="font-semibold text-emerald-700">مطبّق</span>
+                        <div>
+                          <span className="font-semibold text-emerald-700">مطبّق</span>
+                          {ch.externalRollbackNote && (
+                            <div className="mt-0.5 text-[11px] text-red-700">
+                              {ch.externalRollbackNote}
+                            </div>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td className="px-4 py-3">

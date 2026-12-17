@@ -208,7 +208,8 @@ test('Phase 6: Auth Manager catches malformed tokens and never leaks raw secrets
     token: secretToken,
   });
   assert.equal(snap.configured, true);
-  assert.equal(snap.credentialSource, 'runtime_memory');
+  assert.equal(snap.credentialSource, 'encrypted_vault');
+  assert.equal(snap.encryptedAtRest, true);
   assert.equal(JSON.stringify(snap).includes(secretToken), false);
 
   // Clean up test scope

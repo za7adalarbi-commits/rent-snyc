@@ -2,13 +2,13 @@ import { NextResponse } from 'next/server';
 import {
   assertNoExternalApiTokens,
   authenticateBearerRequest,
-  executeSafeRollback,
+  executeRealOrSandboxRollback,
   getWorkspaceForUser,
   updateSyncCheckpoint,
 } from '@/lib/serverStore';
 
 /**
- * Phase 7 & 8: Safe Rollback (Restore old_value) & Scheduled Sync Checkpoint Control.
+ * Phase 7, 8 & 13: Real External Rollback (Restore old_value) & Scheduled Sync Checkpoint Control.
  */
 export async function POST(req: Request) {
   const auth = await authenticateBearerRequest(req.headers.get('authorization'));
@@ -34,13 +34,20 @@ export async function POST(req: Request) {
   }
 
   if (body.action === 'rollback') {
-    const result = executeSafeRollback(auth.user.id, {
+    const result = await executeRealOrSandboxRollback(auth.user.id, {
       changeId: body.changeId,
       runId: body.runId,
     });
     const workspace = await getWorkspaceForUser(auth.user, auth.accessToken);
     return NextResponse.json(
-      { ok: result.ok, restoredCount: result.restoredCount, message: result.message, workspace },
+      {
+        ok: result.ok,
+        restoredCount: result.restoredCount,
+        externalRestoredCount: result.externalRestoredCount,
+        externalVerifiedCount: result.externalVerifiedCount,
+        message: result.message,
+        workspace,
+      },
       { status: result.ok ? 200 : 400 }
     );
   }
