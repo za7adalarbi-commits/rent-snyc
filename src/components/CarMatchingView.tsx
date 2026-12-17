@@ -1,9 +1,11 @@
 'use client';
 
-import { useState } from 'react';
-import { Check, Edit3, XCircle, Plus, Trash2, BookOpen } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Check, Edit3, XCircle, Plus, Trash2, BookOpen, Ban } from 'lucide-react';
 import type { CloudWorkspaceSnapshot } from '@/lib/serverStore';
-import { suggestCarMatches } from '@/core/matching';
+import type { CarMappingStatus } from '@/core/types';
+import { evaluateCarMappings, suggestCarMatches } from '@/core/matching';
+import { CAR_MAPPING_STATUS_AR } from '@/core/syncEngine';
 
 interface CarMatchingViewProps {
   state: CloudWorkspaceSnapshot;
@@ -13,15 +15,25 @@ interface CarMatchingViewProps {
     confidenceScore: number,
     matchReason: string
   ) => void;
+  onRejectCar: (maqamCarId: string) => void;
   onCancelCar: (maqamCarId: string) => void;
   onUpdateAliases: (side: 'maqam' | 'rg', carId: string, aliases: string[]) => void;
   onAddSynonym: (canonical: string, aliases: string[]) => void;
   onRemoveSynonym: (id: string) => void;
 }
 
+const ALL_STATUSES: CarMappingStatus[] = [
+  'Matched',
+  'Possible Match',
+  'Needs Review',
+  'Conflict',
+  'Unmatched',
+];
+
 export function CarMatchingView({
   state,
   onConfirmCar,
+  onRejectCar,
   onCancelCar,
   onUpdateAliases,
   onAddSynonym,
@@ -30,28 +42,49 @@ export function CarMatchingView({
   const [selectedRgByCar, setSelectedRgByCar] = useState<Record<string, string>>({});
   const [editingCarId, setEditingCarId] = useState<string | null>(null);
   const [aliasDraftByCar, setAliasDraftByCar] = useState<Record<string, string>>({});
-  const [filterStatus, setFilterStatus] = useState<'all' | 'confirmed' | 'unmatched'>('all');
+  const [filterStatus, setFilterStatus] = useState<'all' | CarMappingStatus>('all');
   const [searchText, setSearchText] = useState('');
 
-  // Synonym dictionary form
   const [synCanonical, setSynCanonical] = useState('');
   const [synAliases, setSynAliases] = useState('');
 
-  const confirmedCount = state.carMappings.filter((c) => c.confirmed).length;
-  const unmatchedCount = Math.max(0, state.maqamCars.length - confirmedCount);
+  const evaluatedRows = useMemo(
+    () =>
+      evaluateCarMappings(
+        state.maqamCars,
+        state.rgCars,
+        state.carMappings,
+        state.synonyms
+      ),
+    [state.maqamCars, state.rgCars, state.carMappings, state.synonyms]
+  );
 
-  const filteredCars = state.maqamCars.filter((mc) => {
-    const existing = state.carMappings.find((m) => m.maqamCarId === mc.id && m.confirmed);
-    if (filterStatus === 'confirmed' && !existing) return false;
-    if (filterStatus === 'unmatched' && existing) return false;
+  const statusCounts = useMemo(() => {
+    const counts: Record<CarMappingStatus, number> = {
+      Matched: 0,
+      'Possible Match': 0,
+      'Needs Review': 0,
+      Conflict: 0,
+      Unmatched: 0,
+    };
+    for (const row of evaluatedRows) {
+      counts[row.status]++;
+    }
+    return counts;
+  }, [evaluatedRows]);
+
+  const filteredRows = evaluatedRows.filter((row) => {
+    if (filterStatus !== 'all' && row.status !== filterStatus) return false;
     if (searchText.trim()) {
       const q = searchText.trim().toLowerCase();
-      const targetName = existing?.rgCarName?.toLowerCase() ?? '';
+      const targetName = (row.existingMapping?.rgCarName || row.bestSuggestion?.rgCar.name || '').toLowerCase();
       return (
-        mc.name.toLowerCase().includes(q) ||
+        row.maqamCar.name.toLowerCase().includes(q) ||
         targetName.includes(q) ||
-        (mc.category || '').toLowerCase().includes(q) ||
-        (mc.modelYear || '').includes(q)
+        (row.maqamCar.brand || '').toLowerCase().includes(q) ||
+        (row.maqamCar.model || '').toLowerCase().includes(q) ||
+        (row.maqamCar.category || '').toLowerCase().includes(q) ||
+        (row.maqamCar.modelYear || '').includes(q)
       );
     }
     return true;
@@ -71,75 +104,71 @@ export function CarMatchingView({
 
   return (
     <div className="space-y-6">
-      {/* Main Car Name & Model Matching Screen */}
       <section className="rounded-lg border border-slate-200 bg-white p-6">
-        <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
-          <div className="max-w-xl">
-            <h2 className="text-lg font-bold text-slate-900">إدارة أسماء ومطابقة السيارات</h2>
+        <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
+          <div className="max-w-2xl">
+            <h2 className="text-lg font-bold text-slate-900">
+              محرك مطابقة السيارات (Car Mapping Engine — 5 حالات)
+            </h2>
             <p className="mt-1 text-sm text-slate-600">
-              يدعم المقارنة بالعربية والإنجليزية مع التحقق من سنة الموديل والفئة والمرادفات. المطابقة تُحفظ داخل الإضافة فقط دون تغيير الأسماء الأصلية في أي نظام، وأي سيارة غير مؤكدة تُستبعد من التحديث تلقائياً.
+              يقارن المعرف الرسمي، الفرع والشركة، الماركة، الموديل، سنة الموديل، والفئة والمواصفات. يُمنع تحديث مخزون أي سيارة غير مؤكدة أو بها تعارض (Conflict) حتى الاعتماد اليدوي.
             </p>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
-            <input
-              type="search"
-              aria-label="بحث باسم السيارة أو الموديل"
-              placeholder="ابحث باسم السيارة أو السنة..."
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-              className="w-56 rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none"
-            />
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1" role="group" aria-label="تصفية السيارات">
-              <button
-                type="button"
-                onClick={() => setFilterStatus('all')}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                  filterStatus === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                الكل ({state.maqamCars.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setFilterStatus('confirmed')}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                  filterStatus === 'confirmed' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                مؤكدة ({confirmedCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setFilterStatus('unmatched')}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                  filterStatus === 'unmatched' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                غير مطابقة ({unmatchedCount})
-              </button>
-            </div>
-          </div>
+          <input
+            type="search"
+            aria-label="بحث باسم السيارة أو الموديل"
+            placeholder="ابحث بالاسم أو الماركة أو السنة..."
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+            className="w-full max-w-xs rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:outline-none"
+          />
+        </div>
+
+        {/* 5-State Filter Strip */}
+        <div className="mt-4 flex flex-wrap items-center gap-1.5 rounded-lg bg-slate-100 p-1.5" role="group" aria-label="تصفية حسب حالة المطابقة">
+          <button
+            type="button"
+            onClick={() => setFilterStatus('all')}
+            className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
+              filterStatus === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            الكل ({evaluatedRows.length})
+          </button>
+          {ALL_STATUSES.map((st) => (
+            <button
+              key={st}
+              type="button"
+              onClick={() => setFilterStatus(st)}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                filterStatus === st ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {CAR_MAPPING_STATUS_AR[st]} ({statusCounts[st]})
+            </button>
+          ))}
         </div>
 
         <div className="mt-5 overflow-x-auto">
-          <table className="w-full min-w-[920px] border-collapse text-right text-sm">
+          <table className="w-full min-w-[1020px] border-collapse text-right text-sm">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                <th className="px-4 py-3">اسم السيارة في المقام</th>
-                <th className="px-4 py-3">سنة الموديل</th>
-                <th className="px-4 py-3">الفئة</th>
-                <th className="px-4 py-3">اسم السيارة في Rental Gate (مع الاقتراحات)</th>
-                <th className="px-4 py-3">حالة المطابقة</th>
-                <th className="px-4 py-3">الإجراءات</th>
+                <th className="px-4 py-3">سيارة المقام (المصدر)</th>
+                <th className="px-4 py-3">الماركة / السنة / الفئة</th>
+                <th className="px-4 py-3">سيارة Rental Gate المقابلة (الهدف)</th>
+                <th className="px-4 py-3">الحالة (5 حالات)</th>
+                <th className="px-4 py-3">الاعتماد والرفض</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredCars.map((mc) => {
-                const existing = state.carMappings.find((m) => m.maqamCarId === mc.id && m.confirmed);
-                const isEditing = !existing || editingCarId === mc.id;
+              {filteredRows.map((row) => {
+                const mc = row.maqamCar;
+                const existing = row.existingMapping;
+                const isConfirmed = row.status === 'Matched' && Boolean(existing?.confirmed);
+                const isEditing = !isConfirmed || editingCarId === mc.id;
                 const suggestions = suggestCarMatches(mc, state.rgCars, state.synonyms);
-                const topSuggestion = suggestions[0] ?? null;
+                const topSuggestion = row.bestSuggestion;
 
                 const selectedRgId =
                   selectedRgByCar[mc.id] ?? existing?.rgCarId ?? topSuggestion?.rgCar.id ?? '';
@@ -149,13 +178,14 @@ export function CarMatchingView({
                   <tr key={mc.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3.5 align-top">
                       <div className="font-semibold text-slate-900">{mc.name}</div>
-                      <div className="mt-0.5 font-mono text-xs text-slate-500">{mc.id}</div>
-                      {/* Multi-alias support per car */}
-                      <div className="mt-2 flex items-center gap-1.5">
+                      <div className="mt-0.5 font-mono text-xs text-slate-500">
+                        {mc.id} {mc.branchName ? `· ${mc.branchName}` : ''}
+                      </div>
+                      <div className="mt-2">
                         <input
                           type="text"
                           aria-label={`أسماء بديلة لـ ${mc.name}`}
-                          placeholder="أضف أسماء بديلة مفصولة بفاصلة..."
+                          placeholder="أسماء بديلة مفصولة بفاصلة..."
                           value={
                             aliasDraftByCar[mc.id] !== undefined
                               ? aliasDraftByCar[mc.id]
@@ -178,12 +208,13 @@ export function CarMatchingView({
                       </div>
                     </td>
 
-                    <td className="px-4 py-3.5 align-top font-mono tabular-nums text-slate-700">
-                      {mc.modelYear || '—'}
-                    </td>
-
-                    <td className="px-4 py-3.5 align-top text-slate-700">
-                      {mc.category || '—'}
+                    <td className="px-4 py-3.5 align-top text-xs text-slate-700">
+                      <div className="font-semibold text-slate-900">
+                        {mc.brand || '—'} {mc.model || ''}
+                      </div>
+                      <div className="mt-0.5 font-mono tabular-nums text-slate-600">
+                        {mc.modelYear || '—'} · {mc.category || '—'}
+                      </div>
                     </td>
 
                     <td className="px-4 py-3.5 align-top">
@@ -205,66 +236,74 @@ export function CarMatchingView({
                             ))}
                           </select>
 
-                          {topSuggestion && (
-                            <div className="text-xs leading-relaxed text-slate-600">
-                              <span className="font-semibold text-teal-700">
-                                اقتراح ذكي ({topSuggestion.score}%):
-                              </span>{' '}
-                              {topSuggestion.rgCar.name}
-                              <span className="mx-1 text-slate-300">·</span>
-                              <span>{topSuggestion.reason}</span>
-                              {topSuggestion.yearMatches === false && (
-                                <span className="mr-2 font-semibold text-red-700">
-                                  (تحذير: سنة الموديل مختلفة!)
-                                </span>
-                              )}
-                            </div>
+                          <div className="text-xs leading-relaxed text-slate-600">{row.reason}</div>
+                          {row.conflictDetail && (
+                            <div className="text-xs font-semibold text-red-700">{row.conflictDetail}</div>
                           )}
                         </div>
                       ) : (
                         <div>
                           <div className="font-semibold text-slate-900">{existing?.rgCarName}</div>
                           <div className="mt-0.5 text-xs text-slate-500">
-                            <span className="font-mono">{existing?.rgCarId}</span>
-                            {' · '}
-                            <span>سنة {existing?.rgYear || '—'}</span>
-                            {' · '}
-                            <span>{existing?.matchReason}</span>
+                            <span className="font-mono">{existing?.rgCarId}</span> · سنة{' '}
+                            {existing?.rgYear || '—'} · {existing?.matchReason}
                           </div>
                         </div>
                       )}
                     </td>
 
                     <td className="px-4 py-3.5 align-top">
-                      {existing ? (
-                        <span className="text-xs font-semibold text-emerald-700">مطابقة مؤكدة</span>
-                      ) : (
-                        <span className="text-xs font-semibold text-amber-700">
-                          غير مطابقة (مستبعدة تلقائياً)
-                        </span>
-                      )}
+                      <div
+                        className={`text-xs font-bold ${
+                          row.status === 'Matched'
+                            ? 'text-emerald-700'
+                            : row.status === 'Conflict'
+                              ? 'text-red-700'
+                              : row.status === 'Possible Match'
+                                ? 'text-teal-700'
+                                : 'text-amber-700'
+                        }`}
+                      >
+                        {CAR_MAPPING_STATUS_AR[row.status]}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-500">
+                        {row.allowedForSync ? 'مسموح بالتحديث' : 'موقوف للحماية'}
+                      </div>
                     </td>
 
                     <td className="px-4 py-3.5 align-top">
-                      <div className="flex items-center gap-2 whitespace-nowrap">
+                      <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap">
                         {isEditing ? (
-                          <button
-                            type="button"
-                            disabled={!selectedRgId}
-                            onClick={() => {
-                              onConfirmCar(
-                                mc.id,
-                                selectedRgId,
-                                matchedSuggestion?.score ?? 100,
-                                matchedSuggestion?.reason ?? 'تأكيد يدوي من المستخدم'
-                              );
-                              setEditingCarId(null);
-                            }}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-40 whitespace-nowrap"
-                          >
-                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                            تأكيد المطابقة
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              disabled={!selectedRgId}
+                              onClick={() => {
+                                onConfirmCar(
+                                  mc.id,
+                                  selectedRgId,
+                                  matchedSuggestion?.score ?? 100,
+                                  matchedSuggestion?.reason ?? 'اعتماد يدوي من المستخدم'
+                                );
+                                setEditingCarId(null);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-40"
+                            >
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              اعتماد
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onRejectCar(mc.id);
+                                setEditingCarId(null);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                            >
+                              <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                              رفض
+                            </button>
+                          </>
                         ) : (
                           <>
                             <button
@@ -276,18 +315,18 @@ export function CarMatchingView({
                                 }));
                                 setEditingCarId(mc.id);
                               }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                             >
                               <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
-                              تعديل المطابقة
+                              تعديل
                             </button>
                             <button
                               type="button"
                               onClick={() => onCancelCar(mc.id)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap"
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
                             >
                               <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                              إلغاء المطابقة
+                              إلغاء
                             </button>
                           </>
                         )}
@@ -308,7 +347,7 @@ export function CarMatchingView({
           <div>
             <h3 className="text-base font-bold text-slate-900">قاموس مرادفات أسماء السيارات (عربي / إنجليزي)</h3>
             <p className="text-xs text-slate-500">
-              يُستخدم القاموس لرفع دقة اقتراحات المطابقة عند اختلاف الإملاء أو اللغة بين النظامين (مثل Camry ⇄ كامري).
+              يرفع دقة اقتراحات المطابقة بين الأسماء العربية والإنجليزية (مثل Camry ⇄ كامري).
             </p>
           </div>
         </div>

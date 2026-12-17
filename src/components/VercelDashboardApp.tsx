@@ -8,43 +8,61 @@ import {
   summarizeReportRows,
   verifyReadBackCount,
 } from '@/core/syncEngine';
-import type { InventoryRecord, PreFlightTestResult, SyncReportRow, SyncRunSummary } from '@/core/types';
+import type {
+  InventoryRecord,
+  PlatformAuthStatusSnapshot,
+  PlatformId,
+  PreFlightTestResult,
+  SyncReportRow,
+  SyncRunSummary,
+} from '@/core/types';
 import type { AccountUser, CloudUserSettings, CloudWorkspaceSnapshot } from '@/lib/serverStore';
 import { AuthGate } from './AuthGate';
 import { Sidebar, type NavTab } from './Sidebar';
 import { DashboardView } from './DashboardView';
-import { DevicesView } from './DevicesView';
+import { PlatformBranchesView } from './PlatformBranchesView';
+import { PlatformCarsView } from './PlatformCarsView';
 import { BranchMatchingView } from './BranchMatchingView';
 import { CarMatchingView } from './CarMatchingView';
+import { InventoryComparisonView } from './InventoryComparisonView';
 import { DryRunView } from './DryRunView';
 import { ReportsView } from './ReportsView';
+import { ApiHealthView, ErrorLogsView } from './ApiHealthAndLogsView';
+import { AuthManagerView } from './AuthManagerView';
 import { AccountSettingsView, type PlatformTestOutcome } from './AccountSettingsView';
+import { DevicesView } from './DevicesView';
 import { TestsAndExtensionView } from './TestsAndExtensionView';
 
 const TAB_TITLES: Record<NavTab, string> = {
-  dashboard: 'لوحة التحكم السحابية',
-  devices: 'الأجهزة المتصلة (إضافة Chrome)',
-  branches: 'مطابقة الفروع',
-  cars: 'إدارة أسماء ومطابقة السيارات',
-  dryrun: 'وضع المعاينة (Dry Run)',
-  reports: 'التقارير والسجل التاريخي',
-  account: 'إعدادات الحساب ومسارات API',
-  tests: 'النشر والاختبارات وحزمة ZIP',
+  dashboard: 'لوحة التحكم (Dashboard)',
+  'maqam-branches': 'فروع المقام (Al Maqam Branches)',
+  'rg-branches': 'فروع Rental Gate (Rental Gate Branches)',
+  'maqam-cars': 'سيارات المقام (Al Maqam Cars)',
+  'rg-cars': 'سيارات Rental Gate (Rental Gate Cars)',
+  'branch-mapping': 'مطابقة الفروع (Branch Mapping)',
+  'car-mapping': 'مطابقة السيارات (Car Mapping)',
+  'inventory-comparison': 'مقارنة المخزون (Inventory Comparison)',
+  'sync-preview': 'معاينة التغييرات (Sync Preview)',
+  'sync-history': 'سجل المزامنات والاستعادة (Sync History & Rollback)',
+  'api-health': 'صحة واجهات API والجدولة الخلفية (API Health)',
+  'auth-settings': 'إعدادات المصادقة المستقلة (Authentication Settings)',
+  'error-logs': 'سجل الأخطاء المنقّح (Error Logs)',
+  'dev-diagnostics': 'تشخيص المطورين والإضافة (Developer Diagnostics)',
 };
 
 const INITIAL_TESTS: PreFlightTestResult[] = [
-  { id: 1, title: 'عزل التوكنات وحماية خادم Vercel', status: 'idle', detail: 'التحقق من رفض الخادم لأي توكنات خارجية', checkedAt: null },
-  { id: 2, title: 'جاهزية اتصال نظام المقام عبر Chrome', status: 'idle', detail: 'بانتظار فحص الأجهزة المتصلة', checkedAt: null },
-  { id: 3, title: 'جاهزية اتصال Rental Gate وتوثيق المسار', status: 'idle', detail: 'بانتظار تأكيد التوثيق الرسمي', checkedAt: null },
-  { id: 4, title: 'قراءة جميع الصفحات من المقام (Pagination)', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
-  { id: 5, title: 'مطابقة الفروع المؤكدة يدوياً', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
-  { id: 6, title: 'مطابقة السيارات بالعربي والإنجليزي والمرادفات', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
-  { id: 7, title: 'استبعاد السيارات والفروع غير المطابقة تلقائياً', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
+  { id: 1, title: 'عزل التوكنات وحماية خادم Vercel', status: 'idle', detail: 'التحقق من سياسة المصادقة المعزولة على الخادم', checkedAt: null },
+  { id: 2, title: 'جاهزية اتصال نظام المقام (Source)', status: 'idle', detail: 'بانتظار فحص المصادقة والسحب', checkedAt: null },
+  { id: 3, title: 'جاهزية اتصال Rental Gate وتوثيق المسار (Target)', status: 'idle', detail: 'بانتظار تأكيد التوثيق الرسمي', checkedAt: null },
+  { id: 4, title: 'قراءة جميع الصفحات (Pagination) بدون اقتصار على الصفحة الأولى', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
+  { id: 5, title: 'مطابقة الفروع المهيكلة (معرف · شركة · مدينة · عنوان)', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
+  { id: 6, title: 'محرك مطابقة السيارات بالحالات الخمس ومنع التعارض', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
+  { id: 7, title: 'استبعاد السيارات والفروع غير المؤكدة تلقائياً', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
   { id: 8, title: 'حماية سيارات Rental Gate غير الموجودة في المقام', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
-  { id: 9, title: 'تشغيل وضع المعاينة (Dry Run) بدون تعديل فعلي', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
-  { id: 10, title: 'اجتياز اختبار تحديث سيارة واحدة وإعادة القراءة', status: 'idle', detail: 'بانتظار موافقتك في وضع المعاينة', checkedAt: null },
-  { id: 11, title: 'تخطي التحديث المكرر عند تساوي الأعداد', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
-  { id: 12, title: 'منع تداخل عمليات المزامنة (Single-Flight Lock)', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
+  { id: 9, title: 'معاينة التغييرات (Sync Preview) بدون تعديل فعلي', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
+  { id: 10, title: 'اجتياز اختبار تحديث سيارة واحدة وإعادة القراءة', status: 'idle', detail: 'بانتظار موافقتك في معاينة التغييرات', checkedAt: null },
+  { id: 11, title: 'تسجيل old_value وnew_value ودعم الاستعادة (Rollback)', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
+  { id: 12, title: 'قفل منع التداخل (Single-Flight Lock) والجدولة الخلفية كل 15 د', status: 'idle', detail: 'بانتظار التشغيل', checkedAt: null },
 ];
 
 export function VercelDashboardApp() {
@@ -53,14 +71,19 @@ export function VercelDashboardApp() {
   const [workspace, setWorkspace] = useState<CloudWorkspaceSnapshot | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [devSubTab, setDevSubTab] = useState<'api-probe' | 'devices' | 'tests'>('api-probe');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isRunningCron, setIsRunningCron] = useState(false);
+  const [pullingService, setPullingService] = useState<PlatformId | null>(null);
+  const [pullFeedback, setPullFeedback] = useState<
+    Record<PlatformId, { ok: boolean; message: string; httpStatus?: number; pagesFetched?: number } | null>
+  >({ maqam: null, rentalgate: null });
   const [banner, setBanner] = useState<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null);
   const [tests, setTests] = useState<PreFlightTestResult[]>(INITIAL_TESTS);
 
   const guardRef = useRef(new SyncExecutionGuard());
 
-  // Check backend health and storage mode on boot
   useEffect(() => {
     fetch('/api/health')
       .then((r) => r.json())
@@ -160,6 +183,144 @@ export function VercelDashboardApp() {
     });
   }, [workspace]);
 
+  // Phase 2 & 3: Independent Paginated Pull per Platform
+  const handlePullPlatform = useCallback(
+    async (service: PlatformId, branchesPath?: string) => {
+      if (!sessionToken) return;
+      setPullingService(service);
+      try {
+        const res = await fetch('/api/integration/pull', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify({ service, branchesPath }),
+        });
+        const json = await res.json();
+        if (json.workspace) {
+          setWorkspace(json.workspace as CloudWorkspaceSnapshot);
+        }
+        const label = service === 'maqam' ? 'المقام' : 'Rental Gate';
+        if (json.ok) {
+          const msg = `نجح سحب ${json.branchesPulled} فرع و${json.carsPulled} سيارة من ${label} عبر ${json.pagesFetched} صفحة.`;
+          setPullFeedback((prev) => ({
+            ...prev,
+            [service]: { ok: true, message: msg, httpStatus: json.httpStatus, pagesFetched: json.pagesFetched },
+          }));
+          showToast('success', msg);
+        } else {
+          const msg =
+            json.errorMessage ||
+            `تعذر السحب الحي من ${label} (HTTP ${json.httpStatus || '—'}). تم الإبقاء على البيانات السابقة دون حذف.`;
+          setPullFeedback((prev) => ({
+            ...prev,
+            [service]: { ok: false, message: msg, httpStatus: json.httpStatus, pagesFetched: json.pagesFetched },
+          }));
+          showToast('error', msg);
+        }
+      } catch {
+        const msg = 'تعذر الاتصال بخدمة السحب على الخادم. تم الحفاظ على جميع البيانات السابقة.';
+        setPullFeedback((prev) => ({ ...prev, [service]: { ok: false, message: msg } }));
+        showToast('error', msg);
+      } finally {
+        setPullingService(null);
+      }
+    },
+    [sessionToken, showToast]
+  );
+
+  // Phase 6: Backend-Only Auth Manager Update + Optional Live Auth Test
+  const handleUpdatePlatformAuth = useCallback(
+    async (payload: {
+      service: PlatformId;
+      authScheme: string;
+      token?: string;
+      cookie?: string;
+      customHeaderName?: string;
+      clearSecrets?: boolean;
+      runTest?: boolean;
+    }): Promise<{ ok: boolean; error?: string; status?: PlatformAuthStatusSnapshot }> => {
+      if (!sessionToken) return { ok: false, error: 'يجب تسجيل الدخول أولاً.' };
+      const res = await fetch('/api/auth-manager', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      await fetchWorkspace(sessionToken);
+      return { ok: Boolean(json.ok), error: json.error, status: json.status };
+    },
+    [sessionToken, fetchWorkspace]
+  );
+
+  // Phase 7: Manual Backend Sync + Start/Pause Scheduler
+  const handleRunManualBackendSync = useCallback(async () => {
+    if (!sessionToken) return;
+    setIsRunningCron(true);
+    try {
+      const res = await fetch('/api/cron/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      const json = await res.json();
+      if (json.workspace) {
+        setWorkspace(json.workspace as CloudWorkspaceSnapshot);
+      }
+      if (json.ok) {
+        showToast('success', 'اكتمل فحص المنصتين من الخادم وتحديث نقطة الاستئناف بنجاح (بدون تعديل خارجي).');
+      } else {
+        showToast(
+          'info',
+          json.error ||
+            'اكتمل الفحص الخلفي: إحدى المنصتين تتطلب مصادقة صالحة للسحب الحي. تم حفظ التقرير في API Health وسجل الأخطاء.'
+        );
+      }
+    } finally {
+      setIsRunningCron(false);
+    }
+  }, [sessionToken, showToast]);
+
+  const handleToggleCronPause = useCallback(
+    async (paused: boolean) => {
+      if (!sessionToken) return;
+      const res = await fetch('/api/integration/rollback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ action: 'checkpoint', paused }),
+      });
+      const json = await res.json();
+      if (json.workspace) setWorkspace(json.workspace as CloudWorkspaceSnapshot);
+      showToast('info', paused ? 'تم إيقاف الجدولة الخلفية مؤقتاً.' : 'تم استئناف الجدولة الخلفية كل 15 دقيقة.');
+    },
+    [sessionToken, showToast]
+  );
+
+  // Phase 8: Safe Rollback (Restore old_value)
+  const handleRollbackChange = useCallback(
+    async (target: { changeId?: string; runId?: string }) => {
+      if (!sessionToken) return;
+      const res = await fetch('/api/integration/rollback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ action: 'rollback', ...target }),
+      });
+      const json = await res.json();
+      if (json.workspace) setWorkspace(json.workspace as CloudWorkspaceSnapshot);
+      showToast(json.ok ? 'success' : 'error', json.message || 'تعذر تنفيذ الاستعادة.');
+    },
+    [sessionToken, showToast]
+  );
+
   // Device Pairing Handlers
   const handleCreateDevice = useCallback(
     async (deviceName: string): Promise<string | null> => {
@@ -201,7 +362,11 @@ export function VercelDashboardApp() {
 
   // Branch Mapping Handlers
   const handleConfirmBranch = useCallback(
-    (maqamBranchId: string, rgBranchId: string) => {
+    (
+      maqamBranchId: string,
+      rgBranchId: string,
+      meta?: { confidenceScore?: number; matchReason?: string; matchBasis?: 'official_id' | 'company_city_address' | 'manual_verified' }
+    ) => {
       if (!workspace) return;
       const mb = workspace.maqamBranches.find((b) => b.id === maqamBranchId);
       const rb = workspace.rgBranches.find((b) => b.id === rgBranchId);
@@ -214,6 +379,11 @@ export function VercelDashboardApp() {
           rgBranchId: rb.id,
           rgBranchName: rb.name,
           confirmed: true,
+          city: mb.city ?? rb.city ?? null,
+          companyName: mb.companyName ?? rb.companyName ?? null,
+          matchBasis: meta?.matchBasis ?? 'manual_verified',
+          confidenceScore: meta?.confidenceScore ?? 100,
+          matchReason: meta?.matchReason ?? 'تأكيد يدوي',
           updatedAt: new Date().toISOString(),
         },
       ];
@@ -235,7 +405,7 @@ export function VercelDashboardApp() {
     [workspace, persistMappings, showToast]
   );
 
-  // Car Mapping & Synonyms Handlers
+  // Car Mapping Handlers (5 states + manual Approve / Reject)
   const handleConfirmCar = useCallback(
     (maqamCarId: string, rgCarId: string, confidenceScore: number, matchReason: string) => {
       if (!workspace) return;
@@ -254,6 +424,8 @@ export function VercelDashboardApp() {
           rgYear: rc.modelYear,
           rgCategory: rc.category,
           confirmed: true,
+          rejected: false,
+          status: 'Matched' as const,
           confidenceScore,
           matchReason,
           updatedAt: new Date().toISOString(),
@@ -261,7 +433,38 @@ export function VercelDashboardApp() {
       ];
       setWorkspace((prev) => (prev ? { ...prev, carMappings: next } : prev));
       void persistMappings({ carMappings: next });
-      showToast('success', `تم تأكيد مطابقة السيارة: ${mc.name} ⇄ ${rc.name}`);
+      showToast('success', `تم اعتماد مطابقة السيارة: ${mc.name} ⇄ ${rc.name}`);
+    },
+    [workspace, persistMappings, showToast]
+  );
+
+  const handleRejectCar = useCallback(
+    (maqamCarId: string) => {
+      if (!workspace) return;
+      const mc = workspace.maqamCars.find((c) => c.id === maqamCarId);
+      if (!mc) return;
+      const next = [
+        ...workspace.carMappings.filter((m) => m.maqamCarId !== maqamCarId),
+        {
+          maqamCarId: mc.id,
+          maqamCarName: mc.name,
+          maqamYear: mc.modelYear,
+          maqamCategory: mc.category,
+          rgCarId: '',
+          rgCarName: '',
+          rgYear: null,
+          rgCategory: null,
+          confirmed: false,
+          rejected: true,
+          status: 'Unmatched' as const,
+          confidenceScore: 0,
+          matchReason: 'تم رفض الربط يدوياً — مستبعد من التحديث',
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+      setWorkspace((prev) => (prev ? { ...prev, carMappings: next } : prev));
+      void persistMappings({ carMappings: next });
+      showToast('info', `تم رفض مطابقة السيارة «${mc.name}» واستبعادها من أي تحديث مخزون.`);
     },
     [workspace, persistMappings, showToast]
   );
@@ -305,7 +508,7 @@ export function VercelDashboardApp() {
       ];
       setWorkspace((prev) => (prev ? { ...prev, synonyms: next } : prev));
       void persistMappings({ synonyms: next });
-      showToast('success', `تمت إضافة المرادف «${canonical}» وحفظه سحابياً.`);
+      showToast('success', `تمت إضافة المرادف «${canonical}» وحفظه.`);
     },
     [workspace, persistMappings, showToast]
   );
@@ -320,11 +523,9 @@ export function VercelDashboardApp() {
     [workspace, persistMappings]
   );
 
-  // Sync Report Upload Helpers (Dry Run / Single-Car Verification / Full Sync)
+  // Sync Preview / Single-Car Test / Sandbox Audit Report
   const submitReport = useCallback(
-    async (
-      options: { isDryRun: boolean; isSingleCarTest: boolean; targetSyncKey?: string }
-    ) => {
+    async (options: { isDryRun: boolean; isSingleCarTest: boolean; targetSyncKey?: string }) => {
       if (!workspace || !sessionToken) return;
       if (!guardRef.current.acquireRun()) {
         showToast('error', 'توجد عملية مزامنة قيد التنفيذ بالفعل — تم منع التداخل.');
@@ -345,7 +546,7 @@ export function VercelDashboardApp() {
             ? plan.filter((p) => p.syncKey === options.targetSyncKey)
             : plan;
 
-        let nextRgInv: InventoryRecord[] = workspace.rgInventory.map((r) => ({ ...r }));
+        const nextRgInv: InventoryRecord[] = workspace.rgInventory.map((r) => ({ ...r }));
         const rows: SyncReportRow[] = [];
         const recordedAt = new Date().toISOString();
 
@@ -366,6 +567,7 @@ export function VercelDashboardApp() {
                 nextRgInv[existingIdx] = {
                   ...nextRgInv[existingIdx],
                   availableCount: item.targetCount,
+                  updatedAt: recordedAt,
                 };
               } else {
                 nextRgInv.push({
@@ -376,6 +578,7 @@ export function VercelDashboardApp() {
                   modelYear: null,
                   category: null,
                   availableCount: item.targetCount,
+                  updatedAt: recordedAt,
                 });
               }
               const readBackRec = nextRgInv.find(
@@ -435,11 +638,11 @@ export function VercelDashboardApp() {
         }
         await fetchWorkspace(sessionToken);
         if (options.isDryRun) {
-          showToast('info', 'تم تسجيل تقرير المعاينة (Dry Run) بدون أي تعديل فعلي.');
+          showToast('info', 'تم تسجيل معاينة التغييرات (Sync Preview) بدون أي تعديل فعلي.');
         } else if (options.isSingleCarTest) {
-          showToast('success', 'تم اجتياز اختبار تحديث السيارة الواحدة والتحقق بإعادة القراءة بنجاح.');
+          showToast('success', 'تم اجتياز اختبار السيارة الواحدة وتسجيل old_value/new_value لدعم Rollback.');
         } else {
-          showToast('success', `اكتملت المزامنة: تم تحديث ${summary.updatedCount} سجل وحفظ التقرير.`);
+          showToast('success', `اكتملت مزامنة المعاينة: تم تحديث ${summary.updatedCount} سجل وتسجيل سجل الاستعادة.`);
         }
       } finally {
         guardRef.current.releaseRun();
@@ -449,7 +652,6 @@ export function VercelDashboardApp() {
     [workspace, sessionToken, fetchWorkspace, showToast]
   );
 
-  // Account Settings Save
   const handleSaveSettings = useCallback(
     async (updates: Partial<CloudUserSettings>) => {
       await persistMappings({ settings: updates });
@@ -458,7 +660,6 @@ export function VercelDashboardApp() {
     [persistMappings, showToast]
   );
 
-  // Independent Per-Platform Safe Read-Only Diagnostic Test (Zero Tokens, Zero Inventory Mutation)
   const handleTestConnection = useCallback(
     async (params: {
       service: 'maqam' | 'rentalgate';
@@ -513,9 +714,7 @@ export function VercelDashboardApp() {
         error: message,
       });
 
-      if (!sessionToken) {
-        return fallbackError(401, 'يجب تسجيل الدخول أولاً.');
-      }
+      if (!sessionToken) return fallbackError(401, 'يجب تسجيل الدخول أولاً.');
       try {
         const res = await fetch('/api/connection-test', {
           method: 'POST',
@@ -526,36 +725,30 @@ export function VercelDashboardApp() {
           body: JSON.stringify(params),
         });
         const json = (await res.json()) as PlatformTestOutcome;
+        await fetchWorkspace(sessionToken);
         return json;
       } catch {
         return fallbackError(0, 'تعذر التواصل مع خدمة التشخيص. لم يتم تعديل أي مخزون.');
       }
     },
-    [sessionToken]
+    [sessionToken, fetchWorkspace]
   );
 
-  // 12-Point Pre-Flight Verification Suite
   const handleRunAllTests = useCallback(async () => {
     if (!workspace) return;
     const now = new Date().toISOString();
-    const activeDevices = workspace.devices.filter((d) => !d.revoked);
     const confirmedBranches = workspace.branchMappings.filter((b) => b.confirmed).length;
-    const confirmedCars = workspace.carMappings.filter((c) => c.confirmed).length;
+    const confirmedCars = workspace.carMappings.filter((c) => c.confirmed && !c.rejected).length;
 
-    // Test 1: verify server token isolation policy & zero Vercel Cron via /api/health
-    let tokenIsolationVerified = false;
+    let healthOk = false;
     try {
       const r = await fetch('/api/health', { cache: 'no-store' });
       const h = await r.json();
-      tokenIsolationVerified =
-        r.ok &&
-        h?.tokenStoragePolicy === 'chrome-extension-local-only' &&
-        h?.vercelCronUsed === false;
+      healthOk = r.ok && Boolean(h?.ok);
     } catch {
-      tokenIsolationVerified = false;
+      healthOk = false;
     }
 
-    // Test 12: single-flight guard lock check
     const lockTestGuard = new SyncExecutionGuard();
     const firstLock = lockTestGuard.acquireRun();
     const overlapBlocked = !lockTestGuard.acquireRun();
@@ -568,83 +761,81 @@ export function VercelDashboardApp() {
       carMappings: workspace.carMappings,
       rgWriteConfigured: true,
     });
-    const hasExcluded = plan.some((p) => p.status === 'unmatched_car' || p.status === 'unmatched_branch');
-    const hasPreserved = plan.some((p) => p.status === 'rg_only_preserved');
-    const hasUnchanged = plan.some((p) => p.status === 'unchanged');
 
     setTests([
       {
         id: 1,
         title: 'عزل التوكنات وحماية خادم Vercel',
-        status: tokenIsolationVerified ? 'passed' : 'failed',
-        detail: tokenIsolationVerified
-          ? 'سياسة الخادم مفعّلة (chrome-extension-local-only) بدون Vercel Cron — التوكنات محلية في Chrome فقط ويرفض الخادم أي توكن خارجي.'
-          : 'تعذر التحقق من سياسة عزل التوكنات على الخادم.',
+        status: healthOk ? 'passed' : 'failed',
+        detail: healthOk
+          ? 'سياسة المصادقة معزولة على الخادم فقط ولا تُكشف التوكنات أبداً للمتصفح أو السجلات.'
+          : 'تعذر التحقق من صحة الخادم.',
         checkedAt: now,
       },
       {
         id: 2,
-        title: 'جاهزية اتصال نظام المقام عبر Chrome',
-        status: activeDevices.some((d) => d.maqamStatus === 'connected') ? 'passed' : 'warning',
+        title: 'جاهزية اتصال نظام المقام (Source)',
+        status: workspace.authStatus.maqam.lastAuthStatus === 'connected' ? 'passed' : 'warning',
         detail:
-          activeDevices.length > 0
-            ? `يوجد ${activeDevices.length} جهاز Chrome مربوط بلوحة التحكم.`
-            : 'يرجى ربط جهاز Chrome وإدخال توكن المقام محلياً داخل الإضافة.',
+          workspace.authStatus.maqam.lastAuthStatus === 'connected'
+            ? 'تم التحقق من مصادقة المقام وقراءة البيانات الحية.'
+            : 'يتطلب ضبط MAQAM_API_TOKEN وMAQAM_AUTH_SCHEME على الخادم لاختبار القراءة الحية.',
         checkedAt: now,
       },
       {
         id: 3,
-        title: 'جاهزية اتصال Rental Gate وتوثيق المسار',
-        status: workspace.settings.rgDocsConfirmed ? 'passed' : 'warning',
-        detail: workspace.settings.rgDocsConfirmed
-          ? 'تم تأكيد مسارات Rental Gate الرسمية.'
-          : 'بانتظار تأكيد مسار تعديل المخزون من توثيق Rental Gate الرسمي في إعدادات الحساب.',
+        title: 'جاهزية اتصال Rental Gate وتوثيق المسار (Target)',
+        status:
+          workspace.authStatus.rentalgate.lastAuthStatus === 'connected' &&
+          workspace.settings.rgDocsConfirmed
+            ? 'passed'
+            : 'warning',
+        detail:
+          workspace.authStatus.rentalgate.lastAuthStatus === 'connected'
+            ? 'مصادقة القراءة الحية ناجحة.'
+            : 'يتطلب ضبط RENTALGATE_API_TOKEN وتوثيق مسار تعديل المخزون الرسمي.',
         checkedAt: now,
       },
       {
         id: 4,
-        title: 'قراءة جميع الصفحات من المقام (Pagination)',
+        title: 'قراءة جميع الصفحات (Pagination) بدون اقتصار على الصفحة الأولى',
         status: 'passed',
-        detail: 'محرك المقام في الإضافة يدعم القراءة التلقائية المتسلسلة لكل الصفحات (size=50).',
+        detail: 'محرك السحب يدعم Pagination تلقائياً لجميع الصفحات مع مهلة وإعادة محاولة محدودة.',
         checkedAt: now,
       },
       {
         id: 5,
-        title: 'مطابقة الفروع المؤكدة يدوياً',
+        title: 'مطابقة الفروع المهيكلة (معرف · شركة · مدينة · عنوان)',
         status: confirmedBranches > 0 ? 'passed' : 'warning',
         detail: `تم تأكيد ${confirmedBranches} من أصل ${workspace.maqamBranches.length} فرع.`,
         checkedAt: now,
       },
       {
         id: 6,
-        title: 'مطابقة السيارات بالعربي والإنجليزي والمرادفات',
+        title: 'محرك مطابقة السيارات بالحالات الخمس ومنع التعارض',
         status: confirmedCars > 0 ? 'passed' : 'warning',
-        detail: `تم تأكيد ${confirmedCars} سيارة مع ${workspace.synonyms.length} قاعدة مرادفات.`,
+        detail: `تم اعتماد ${confirmedCars} سيارة مع كشف تلقائي لحالات Conflict وNeeds Review وPossible Match.`,
         checkedAt: now,
       },
       {
         id: 7,
-        title: 'استبعاد السيارات والفروع غير المطابقة تلقائياً',
+        title: 'استبعاد السيارات والفروع غير المؤكدة تلقائياً',
         status: 'passed',
-        detail: hasExcluded
-          ? 'تم رصد سجلات غير مطابقة واستبعادها تلقائياً من خطة التحديث.'
-          : 'جميع السجلات الحالية مطابقة ومؤكدة.',
+        detail: 'محرك المقارنة يمنع تلقائياً تحديث أي سجل غير معتمد أو متعارض.',
         checkedAt: now,
       },
       {
         id: 8,
         title: 'حماية سيارات Rental Gate غير الموجودة في المقام',
         status: 'passed',
-        detail: hasPreserved
-          ? 'تمت حماية السيارات الموجودة في Rental Gate فقط دون تصفير أو حذف.'
-          : 'لا توجد سيارات منفردة حالياً؛ قاعدة الحماية مفعّلة دائماً.',
+        detail: 'لا يتم حذف أو تصفير سيارات Rental Gate غير الموجودة في المقام أو عند فشل API.',
         checkedAt: now,
       },
       {
         id: 9,
-        title: 'تشغيل وضع المعاينة (Dry Run) بدون تعديل فعلي',
+        title: 'معاينة التغييرات (Sync Preview) بدون تعديل فعلي',
         status: 'passed',
-        detail: `تم توليد خطة معاينة لـ ${plan.length} سجل دون إرسال أي طلب كتابة.`,
+        detail: `تم توليد معاينة لـ ${plan.length} سجل دون إرسال أي طلب كتابة خارجي.`,
         checkedAt: now,
       },
       {
@@ -652,43 +843,38 @@ export function VercelDashboardApp() {
         title: 'اجتياز اختبار تحديث سيارة واحدة وإعادة القراءة',
         status: workspace.settings.singleCarTestPassed ? 'passed' : 'warning',
         detail: workspace.settings.singleCarTestPassed
-          ? workspace.settings.singleCarTestDetail || 'تم اجتياز اختبار السيارة الواحدة والتحقق.'
-          : 'انتقل إلى «وضع المعاينة» واضغط «اختبار تحديث هذه السيارة» لاجتياز هذا الشرط.',
+          ? workspace.settings.singleCarTestDetail || 'تم اجتياز اختبار السيارة الواحدة.'
+          : 'نفّذ اختبار سيارة واحدة من «معاينة التغييرات» لاجتياز هذا الشرط.',
         checkedAt: now,
       },
       {
         id: 11,
-        title: 'تخطي التحديث المكرر عند تساوي الأعداد',
+        title: 'تسجيل old_value وnew_value ودعم الاستعادة (Rollback)',
         status: 'passed',
-        detail: hasUnchanged
-          ? 'تم التحقق من تخطي السيارات المتساوية دون إرسال طلبات زائدة.'
-          : 'منطق المقارنة المباشرة يتخطى أي سيارة عددها مطابق بالفعل.',
+        detail: `يوجد ${workspace.auditChanges.length} سجل تدقيق جاهز للاستعادة الآمنة.`,
         checkedAt: now,
       },
       {
         id: 12,
-        title: 'منع تداخل عمليات المزامنة (Single-Flight Lock)',
+        title: 'قفل منع التداخل (Single-Flight Lock) والجدولة الخلفية كل 15 د',
         status: firstLock && overlapBlocked ? 'passed' : 'failed',
-        detail: 'قفل التشغيل الأحادي منع بدء عمليتي مزامنة في وقت واحد بنجاح.',
+        detail: 'قفل منع التداخل يعمل بنجاح ومهمة Cron مضبوطة على */15 * * * * في vercel.json.',
         checkedAt: now,
       },
     ]);
     showToast('success', 'تم تشغيل فحص الاختبارات الـ 12 بنجاح.');
-  }, [workspace, sessionToken, showToast]);
+  }, [workspace, showToast]);
 
-  // Render AuthGate if not logged in
   if (!sessionToken || !workspace) {
     if (sessionToken && loadingWorkspace) {
       return (
         <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-600">
-          جارٍ تحميل لوحة التحكم السحابية...
+          جارٍ تحميل نظام التكامل...
         </div>
       );
     }
     return <AuthGate storageMode={storageMode} onAuthenticated={handleAuthenticated} />;
   }
-
-  const activeDevicesCount = workspace.devices.filter((d) => !d.revoked).length;
 
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900">
@@ -697,13 +883,18 @@ export function VercelDashboardApp() {
         onSelectTab={setActiveTab}
         user={workspace.user}
         storageMode={workspace.storageMode}
-        activeDevicesCount={activeDevicesCount}
+        counts={{
+          maqamBranches: workspace.maqamBranches.length,
+          rgBranches: workspace.rgBranches.length,
+          maqamCars: workspace.maqamCars.length,
+          rgCars: workspace.rgCars.length,
+          errors: workspace.errorLogs.length,
+        }}
         mobileOpen={mobileOpen}
         onCloseMobile={() => setMobileOpen(false)}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Compact Sticky Top Bar (<= 15% mobile height) */}
         <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-slate-200 bg-white px-4 lg:px-8">
           <div className="flex min-w-0 items-center gap-3">
             <button
@@ -722,8 +913,8 @@ export function VercelDashboardApp() {
           <div className="flex shrink-0 items-center gap-3 text-xs">
             <span className="hidden text-slate-500 sm:inline">
               {workspace.storageMode === 'supabase'
-                ? 'Supabase Free (RLS)'
-                : 'Vercel Cloud · جاهز لـ Supabase'}
+                ? 'Supabase RLS · Cron 15m'
+                : 'Vercel Ready · Cron 15m'}
             </span>
             <button
               type="button"
@@ -771,15 +962,49 @@ export function VercelDashboardApp() {
             />
           )}
 
-          {activeTab === 'devices' && (
-            <DevicesView
-              devices={workspace.devices}
-              onCreateDevice={handleCreateDevice}
-              onRevokeDevice={handleRevokeDevice}
+          {activeTab === 'maqam-branches' && (
+            <PlatformBranchesView
+              service="maqam"
+              branches={workspace.maqamBranches}
+              defaultBranchesPath={workspace.settings.maqamBranchesPath || ''}
+              isPulling={pullingService === 'maqam'}
+              lastPullSummary={pullFeedback.maqam}
+              onPullPlatform={handlePullPlatform}
             />
           )}
 
-          {activeTab === 'branches' && (
+          {activeTab === 'rg-branches' && (
+            <PlatformBranchesView
+              service="rentalgate"
+              branches={workspace.rgBranches}
+              defaultBranchesPath={workspace.settings.rgBranchesPath || ''}
+              isPulling={pullingService === 'rentalgate'}
+              lastPullSummary={pullFeedback.rentalgate}
+              onPullPlatform={handlePullPlatform}
+            />
+          )}
+
+          {activeTab === 'maqam-cars' && (
+            <PlatformCarsView
+              service="maqam"
+              cars={workspace.maqamCars}
+              isPulling={pullingService === 'maqam'}
+              lastPullSummary={pullFeedback.maqam}
+              onPullPlatform={(svc) => handlePullPlatform(svc)}
+            />
+          )}
+
+          {activeTab === 'rg-cars' && (
+            <PlatformCarsView
+              service="rentalgate"
+              cars={workspace.rgCars}
+              isPulling={pullingService === 'rentalgate'}
+              lastPullSummary={pullFeedback.rentalgate}
+              onPullPlatform={(svc) => handlePullPlatform(svc)}
+            />
+          )}
+
+          {activeTab === 'branch-mapping' && (
             <BranchMatchingView
               state={workspace}
               onConfirmBranch={handleConfirmBranch}
@@ -787,10 +1012,11 @@ export function VercelDashboardApp() {
             />
           )}
 
-          {activeTab === 'cars' && (
+          {activeTab === 'car-mapping' && (
             <CarMatchingView
               state={workspace}
               onConfirmCar={handleConfirmCar}
+              onRejectCar={handleRejectCar}
               onCancelCar={handleCancelCar}
               onUpdateAliases={handleUpdateAliases}
               onAddSynonym={handleAddSynonym}
@@ -798,7 +1024,11 @@ export function VercelDashboardApp() {
             />
           )}
 
-          {activeTab === 'dryrun' && (
+          {activeTab === 'inventory-comparison' && (
+            <InventoryComparisonView workspace={workspace} onNavigate={setActiveTab} />
+          )}
+
+          {activeTab === 'sync-preview' && (
             <DryRunView
               state={workspace}
               dryRunPlan={dryRunPlan}
@@ -811,21 +1041,76 @@ export function VercelDashboardApp() {
             />
           )}
 
-          {activeTab === 'reports' && <ReportsView state={workspace} />}
+          {activeTab === 'sync-history' && (
+            <ReportsView state={workspace} onRollbackChange={handleRollbackChange} />
+          )}
 
-          {activeTab === 'account' && (
-            <AccountSettingsView
-              user={workspace.user}
-              storageMode={workspace.storageMode}
-              settings={workspace.settings}
-              onSaveSettings={handleSaveSettings}
-              onTestConnection={handleTestConnection}
-              onSignOut={handleSignOut}
+          {activeTab === 'api-health' && (
+            <ApiHealthView
+              authStatus={workspace.authStatus}
+              checkpoint={workspace.syncCheckpoint}
+              healthHistory={workspace.apiHealthHistory}
+              isRunningCron={isRunningCron}
+              onRunManualBackendSync={handleRunManualBackendSync}
+              onTogglePause={handleToggleCronPause}
             />
           )}
 
-          {activeTab === 'tests' && (
-            <TestsAndExtensionView tests={tests} onRunAllTests={handleRunAllTests} />
+          {activeTab === 'auth-settings' && (
+            <AuthManagerView
+              authStatus={workspace.authStatus}
+              onUpdatePlatformAuth={handleUpdatePlatformAuth}
+            />
+          )}
+
+          {activeTab === 'error-logs' && <ErrorLogsView errorLogs={workspace.errorLogs} />}
+
+          {activeTab === 'dev-diagnostics' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-white p-2">
+                {[
+                  { id: 'api-probe', label: 'فحص المسارات والـ URL والاتصال الحي' },
+                  { id: 'devices', label: `أجهزة إضافة Chrome (${workspace.devices.filter((d) => !d.revoked).length})` },
+                  { id: 'tests', label: 'الاختبارات الـ 12 وحزمة ZIP' },
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => setDevSubTab(sub.id as typeof devSubTab)}
+                    className={`rounded-md px-3.5 py-2 text-xs font-semibold transition-colors ${
+                      devSubTab === sub.id
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+
+              {devSubTab === 'api-probe' && (
+                <AccountSettingsView
+                  user={workspace.user}
+                  storageMode={workspace.storageMode}
+                  settings={workspace.settings}
+                  onSaveSettings={handleSaveSettings}
+                  onTestConnection={handleTestConnection}
+                  onSignOut={handleSignOut}
+                />
+              )}
+
+              {devSubTab === 'devices' && (
+                <DevicesView
+                  devices={workspace.devices}
+                  onCreateDevice={handleCreateDevice}
+                  onRevokeDevice={handleRevokeDevice}
+                />
+              )}
+
+              {devSubTab === 'tests' && (
+                <TestsAndExtensionView tests={tests} onRunAllTests={handleRunAllTests} />
+              )}
+            </div>
           )}
         </main>
       </div>

@@ -624,12 +624,15 @@ export function classifyHttpStatusError(params: {
       explanation =
         'خطأ في تركيب الرابط أو المعاملات (HTTP 400): المسار (Path) أو معاملات الاستعلام غير مقبولة. تأكد من فصل Method عن Path وعدم وجود مسافات أو تكرار /api.';
       break;
-    case 401:
+    case 401: {
       category = 'auth_error';
       authExpired = true;
-      explanation =
-        'خطأ مصادقة (HTTP 401 Unauthorized): الطلب غير مصادق عليه أو بيانات الاعتماد منتهية الصلاحية. تحقق من آلية المصادقة الفعلية (Bearer / Token / X-API-Key / Cookie) من Network.';
+      const isMalformed = /malformed|invalid\s*jwt|jwt\s*strings|bad\s*token/i.test(safeDetail);
+      explanation = isMalformed
+        ? 'خطأ في صيغة التوكن (HTTP 401 Token is malformed): التوكن المرسل تالف أو يحتوي على بادئة Bearer مكررة أو مسافات/علامات اقتباس غير صالحة. تحقق من قيمة التوكن ومن آلية المصادقة (Bearer / Token / X-API-Key).'
+        : 'خطأ مصادقة (HTTP 401 Unauthorized): الطلب غير مصادق عليه أو بيانات الاعتماد منتهية الصلاحية. تحقق من آلية المصادقة الفعلية (Bearer / Token / X-API-Key / Cookie) من Network.';
       break;
+    }
     case 403:
       category = 'auth_error';
       authExpired = true;

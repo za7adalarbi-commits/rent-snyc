@@ -1,8 +1,12 @@
 import type {
   BranchMapping,
   CarMapping,
+  CarMappingStatus,
+  DataSourceProvenance,
   DryRunItem,
+  InventoryComparisonRow,
   InventoryRecord,
+  SyncAuditChange,
   SyncReportRow,
   SyncRowStatus,
 } from './types';
@@ -28,8 +32,11 @@ export function sanitizeMessage(message: string, secrets: string[]): string {
       safe = safe.split(trimmed).join('[REDACTED_TOKEN]');
     }
   }
-  // Also strip common Bearer/Token header patterns
-  safe = safe.replace(/(Bearer|Token)\s+[A-Za-z0-9._\-+/=]{12,}/gi, '$1 [REDACTED_TOKEN]');
+  // Strip common Bearer/Token/Cookie header patterns and JWTs
+  safe = safe
+    .replace(/(Bearer|Token)\s+[A-Za-z0-9._\-+/=]{12,}/gi, '$1 [REDACTED_TOKEN]')
+    .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED_JWT]')
+    .replace(/(Cookie|Set-Cookie|X-API-Key)\s*[:=]\s*[^\s;]+/gi, '$1: [REDACTED]');
   return safe;
 }
 
@@ -51,7 +58,7 @@ export interface ComputeDryRunInput {
 /**
  * Computes the complete Dry Run preview plan with strict inventory safety rules:
  * - Exact replacement (targetCount = maqam.availableCount, never adding diff).
- * - Never updates unconfirmed branches or unconfirmed cars.
+ * - Never updates unconfirmed, rejected, or conflicted branches/cars.
  * - Never updates if count is already equal.
  * - Never zeroes or deletes Rental Gate cars absent from Maqam (explicitly marked rg_only_preserved).
  * - Marks items skipped_safety when Rental Gate write endpoint/docs are not confirmed.
@@ -72,9 +79,19 @@ export function computeDryRunPlan(input: ComputeDryRunInput): DryRunItem[] {
     }
   }
 
+  // Detect duplicate target RG car conflicts before allowing any update
+  const rgCarClaimCounts = new Map<string, number>();
+  for (const cm of carMappings) {
+    if (cm.rgCarId && !cm.rejected) {
+      rgCarClaimCounts.set(cm.rgCarId, (rgCarClaimCounts.get(cm.rgCarId) ?? 0) + 1);
+    }
+  }
+
   const confirmedCarByMaqamId = new Map<string, CarMapping>();
   for (const cm of carMappings) {
-    if (cm.confirmed && cm.maqamCarId && cm.rgCarId) {
+    const hasConflict =
+      cm.status === 'Conflict' || (cm.rgCarId ? (rgCarClaimCounts.get(cm.rgCarId) ?? 0) > 1 : false);
+    if (cm.confirmed && !cm.rejected && !hasConflict && cm.maqamCarId && cm.rgCarId) {
       confirmedCarByMaqamId.set(cm.maqamCarId, cm);
     }
   }
@@ -131,7 +148,7 @@ export function computeDryRunPlan(input: ComputeDryRunInput): DryRunItem[] {
         diff: null,
         willUpdate: false,
         status: 'unmatched_car',
-        reason: 'السيارة غير مطابقة بشكل مؤكد — تم الاستبعاد للحماية',
+        reason: 'السيارة غير مطابقة بشكل مؤكد أو بها تعارض — تم الاستبعاد للحماية',
       });
       continue;
     }
@@ -141,7 +158,6 @@ export function computeDryRunPlan(input: ComputeDryRunInput): DryRunItem[] {
     const rgRec = rgIndex.get(syncKey);
     const currentRgCount = rgRec ? rgRec.availableCount : 0;
 
-    // Validate Maqam count is non-negative integer
     if (!Number.isInteger(mRec.availableCount) || mRec.availableCount < 0) {
       items.push({
         syncKey,
@@ -260,6 +276,175 @@ export function computeDryRunPlan(input: ComputeDryRunInput): DryRunItem[] {
 }
 
 /**
+ * Phase 5: Inventory Comparison Engine
+ * Builds side-by-side comparison rows showing source & target names, branches,
+ * current stocks, stock difference, last updated timestamp, mapping status, and proposed action.
+ */
+export function buildInventoryComparisonRows(input: {
+  maqamInventory: InventoryRecord[];
+  rgInventory: InventoryRecord[];
+  branchMappings: BranchMapping[];
+  carMappings: CarMapping[];
+  rgWriteConfigured: boolean;
+}): InventoryComparisonRow[] {
+  const { maqamInventory, rgInventory, branchMappings, carMappings, rgWriteConfigured } = input;
+
+  const branchByMaqamId = new Map(branchMappings.map((b) => [b.maqamBranchId, b]));
+  const carByMaqamId = new Map(carMappings.map((c) => [c.maqamCarId, c]));
+  const rgClaimCounts = new Map<string, number>();
+  for (const cm of carMappings) {
+    if (cm.rgCarId && !cm.rejected) {
+      rgClaimCounts.set(cm.rgCarId, (rgClaimCounts.get(cm.rgCarId) ?? 0) + 1);
+    }
+  }
+
+  const rgIndex = new Map<string, InventoryRecord>();
+  for (const rec of rgInventory) {
+    rgIndex.set(buildSyncKey(rec.branchId, rec.carId), rec);
+  }
+
+  return maqamInventory.map((mRec) => {
+    const bMap = branchByMaqamId.get(mRec.branchId) ?? null;
+    const cMap = carByMaqamId.get(mRec.carId) ?? null;
+    const branchConfirmed = Boolean(bMap?.confirmed && bMap.rgBranchId);
+
+    const hasConflict = Boolean(
+      cMap &&
+        !cMap.rejected &&
+        (cMap.status === 'Conflict' || (cMap.rgCarId && (rgClaimCounts.get(cMap.rgCarId) ?? 0) > 1))
+    );
+
+    let mappingStatus: CarMappingStatus = 'Unmatched';
+    if (cMap) {
+      if (cMap.rejected) mappingStatus = 'Unmatched';
+      else if (hasConflict) mappingStatus = 'Conflict';
+      else if (cMap.confirmed) mappingStatus = 'Matched';
+      else mappingStatus = cMap.status ?? 'Needs Review';
+    }
+
+    const carConfirmed = mappingStatus === 'Matched';
+    const rgRec =
+      bMap?.rgBranchId && cMap?.rgCarId
+        ? rgIndex.get(buildSyncKey(bMap.rgBranchId, cMap.rgCarId)) ?? null
+        : null;
+
+    const targetStock = branchConfirmed && carConfirmed ? (rgRec ? rgRec.availableCount : 0) : null;
+    const stockDiff = targetStock !== null ? mRec.availableCount - targetStock : null;
+
+    let proposedAction: InventoryComparisonRow['proposedAction'] = 'blocked_unconfirmed';
+    let proposedReason = 'بانتظار اعتماد مطابقة الفرع والسيارة قبل أي تغيير';
+
+    if (branchConfirmed && carConfirmed) {
+      if (stockDiff === 0) {
+        proposedAction = 'no_change';
+        proposedReason = 'المخزون متطابق تماماً ولا يلزم أي تعديل';
+      } else if (!rgWriteConfigured) {
+        proposedAction = 'blocked_write_unconfirmed';
+        proposedReason = `فرق مقترح (${stockDiff! > 0 ? `+${stockDiff}` : stockDiff}) — موقوف حتى توثيق مسار التعديل في Rental Gate`;
+      } else {
+        proposedAction = 'update';
+        proposedReason = `تحديث مقترح: من ${targetStock} إلى ${mRec.availableCount}`;
+      }
+    } else if (!branchConfirmed) {
+      proposedReason = 'الفرع غير معتمد في جدول مطابقة الفروع';
+    } else if (mappingStatus === 'Conflict') {
+      proposedReason = 'يوجد تعارض في مطابقة السيارة — موقوف تلقائياً للحماية';
+    } else {
+      proposedReason = `حالة المطابقة (${mappingStatus}) — يتطلب اعتماداً يدوياً`;
+    }
+
+    const dataSource: DataSourceProvenance = mRec.dataSource ?? 'preview_seed';
+
+    return {
+      comparisonKey: `${mRec.branchId}::${mRec.carId}`,
+      maqamCarId: mRec.carId,
+      maqamCarName: mRec.carName,
+      rgCarId: cMap?.rgCarId ?? null,
+      rgCarName: cMap?.rgCarName ?? null,
+      maqamBranchId: mRec.branchId,
+      maqamBranchName: mRec.branchName,
+      rgBranchId: bMap?.rgBranchId ?? null,
+      rgBranchName: bMap?.rgBranchName ?? null,
+      sourceStock: mRec.availableCount,
+      targetStock,
+      stockDiff,
+      lastUpdatedAt: mRec.updatedAt ?? rgRec?.updatedAt ?? null,
+      mappingStatus,
+      branchConfirmed,
+      carConfirmed,
+      proposedAction,
+      proposedReason,
+      dataSource,
+    };
+  });
+}
+
+/**
+ * Phase 7: Incremental sync helper.
+ * Filters inventory records updated at or after `sinceIso` when `updatedAt` timestamps are present.
+ * Falls back safely to full dataset if source records do not expose `updatedAt`.
+ */
+export function filterIncrementalInventory(
+  records: InventoryRecord[],
+  sinceIso: string | null
+): { records: InventoryRecord[]; mode: 'incremental' | 'full' } {
+  if (!sinceIso) return { records, mode: 'full' };
+  const sinceMs = Date.parse(sinceIso);
+  if (Number.isNaN(sinceMs)) return { records, mode: 'full' };
+  const hasTimestamps = records.some((r) => Boolean(r.updatedAt));
+  if (!hasTimestamps) return { records, mode: 'full' };
+  const filtered = records.filter((r) => {
+    if (!r.updatedAt) return true;
+    const recMs = Date.parse(r.updatedAt);
+    return Number.isNaN(recMs) || recMs >= sinceMs;
+  });
+  return { records: filtered, mode: 'incremental' };
+}
+
+/**
+ * Phase 8: Rollback / Restore helper.
+ * Restores `oldValue` for the selected recorded audit changes without deleting records
+ * or touching bookings/customers.
+ */
+export function applyRollbackToInventory(
+  currentRgInventory: InventoryRecord[],
+  changesToRestore: SyncAuditChange[]
+): {
+  restoredInventory: InventoryRecord[];
+  restoredCount: number;
+  restoredIds: string[];
+} {
+  const activeChanges = changesToRestore.filter((c) => !c.rolledBack);
+  if (activeChanges.length === 0) {
+    return { restoredInventory: currentRgInventory, restoredCount: 0, restoredIds: [] };
+  }
+
+  const restoreMap = new Map<string, SyncAuditChange>();
+  for (const ch of activeChanges) {
+    restoreMap.set(buildSyncKey(ch.branchId, ch.carId), ch);
+  }
+
+  const restoredIds: string[] = [];
+  const nextInventory = currentRgInventory.map((rec) => {
+    const key = buildSyncKey(rec.branchId, rec.carId);
+    const ch = restoreMap.get(key);
+    if (!ch) return rec;
+    restoredIds.push(ch.id);
+    return {
+      ...rec,
+      availableCount: ch.oldValue,
+      updatedAt: new Date().toISOString(),
+    };
+  });
+
+  return {
+    restoredInventory: nextInventory,
+    restoredCount: restoredIds.length,
+    restoredIds,
+  };
+}
+
+/**
  * Prevents duplicate / overlapping execution using a single-flight mutex + cycle idempotency map.
  */
 export class SyncExecutionGuard {
@@ -321,6 +506,14 @@ export const STATUS_LABELS_AR: Record<SyncRowStatus, string> = {
   auth_error: 'خطأ في التوثيق',
   skipped_safety: 'تم التخطي للحماية',
   rg_only_preserved: 'محمية (غير موجودة في المقام)',
+};
+
+export const CAR_MAPPING_STATUS_AR: Record<CarMappingStatus, string> = {
+  Matched: 'مطابقة مؤكدة (Matched)',
+  Unmatched: 'غير مطابقة (Unmatched)',
+  'Possible Match': 'تطابق محتمل (Possible Match)',
+  Conflict: 'تعارض (Conflict)',
+  'Needs Review': 'تحتاج مراجعة (Needs Review)',
 };
 
 export function summarizeReportRows(rows: SyncReportRow[]) {

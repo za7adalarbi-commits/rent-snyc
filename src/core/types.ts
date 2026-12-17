@@ -1,8 +1,25 @@
-export type AuthScheme = 'bearer' | 'token' | 'x-api-key' | 'custom';
+export type AuthScheme = 'bearer' | 'token' | 'x-api-key' | 'custom' | 'cookie' | 'unverified';
 
 export type ConnectionState = 'unconfigured' | 'testing' | 'connected' | 'expired' | 'error';
 
 export type OperationMode = 'sandbox' | 'live';
+
+export type PlatformId = 'maqam' | 'rentalgate';
+
+export type DataSourceProvenance = 'live_api' | 'preview_seed';
+
+export type CarMappingStatus =
+  | 'Matched'
+  | 'Unmatched'
+  | 'Possible Match'
+  | 'Conflict'
+  | 'Needs Review';
+
+export type BranchMatchBasis =
+  | 'official_id'
+  | 'company_city_address'
+  | 'manual_verified'
+  | 'unmatched';
 
 export interface MaqamFieldMapping {
   itemsPath: string;
@@ -49,7 +66,19 @@ export interface ApiConnectionConfig {
 export interface BranchRecord {
   id: string;
   name: string;
-  city?: string;
+  platform?: PlatformId;
+  nameAr?: string | null;
+  nameEn?: string | null;
+  city?: string | null;
+  address?: string | null;
+  status?: string | null;
+  companyId?: string | null;
+  companyName?: string | null;
+  contactPhone?: string | null;
+  contactEmail?: string | null;
+  dataSource?: DataSourceProvenance;
+  rawPayload?: Record<string, unknown> | null;
+  lastSyncedAt?: string | null;
 }
 
 export interface CarRecord {
@@ -58,6 +87,37 @@ export interface CarRecord {
   modelYear: string | null;
   category: string | null;
   aliases?: string[];
+  // Phase 3 comprehensive fields (strictly nullable when absent from API response)
+  platform?: PlatformId;
+  branchId?: string | null;
+  branchName?: string | null;
+  companyId?: string | null;
+  companyName?: string | null;
+  brand?: string | null;
+  model?: string | null;
+  nameAr?: string | null;
+  nameEn?: string | null;
+  carType?: string | null;
+  transmission?: string | null;
+  fuelType?: string | null;
+  seats?: number | null;
+  doors?: number | null;
+  color?: string | null;
+  plateNumber?: string | null;
+  dailyPrice?: number | null;
+  weeklyPrice?: number | null;
+  monthlyPrice?: number | null;
+  availability?: boolean | string | null;
+  currentStock?: number | null;
+  newStock?: number | null;
+  description?: string | null;
+  images?: string[];
+  activeStatus?: string | null;
+  fieldProvenance?: Record<string, string>;
+  rawPayload?: Record<string, unknown> | null;
+  dataSource?: DataSourceProvenance;
+  lastSyncedAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface InventoryRecord {
@@ -68,6 +128,8 @@ export interface InventoryRecord {
   modelYear: string | null;
   category: string | null;
   availableCount: number;
+  updatedAt?: string | null;
+  dataSource?: DataSourceProvenance;
 }
 
 export interface BranchMapping {
@@ -77,6 +139,12 @@ export interface BranchMapping {
   rgBranchName: string;
   confirmed: boolean;
   updatedAt: string;
+  officialLinkId?: string | null;
+  companyName?: string | null;
+  city?: string | null;
+  matchBasis?: BranchMatchBasis;
+  confidenceScore?: number;
+  matchReason?: string;
 }
 
 export interface CarMapping {
@@ -92,6 +160,12 @@ export interface CarMapping {
   confidenceScore: number;
   matchReason: string;
   updatedAt: string;
+  // Phase 4 mapping engine fields
+  status?: CarMappingStatus;
+  officialLinkId?: string | null;
+  companyId?: string | null;
+  branchId?: string | null;
+  rejected?: boolean;
 }
 
 export interface SynonymEntry {
@@ -127,6 +201,106 @@ export interface DryRunItem {
   willUpdate: boolean;
   status: SyncRowStatus;
   reason: string;
+}
+
+export interface InventoryComparisonRow {
+  comparisonKey: string;
+  maqamCarId: string;
+  maqamCarName: string;
+  rgCarId: string | null;
+  rgCarName: string | null;
+  maqamBranchId: string;
+  maqamBranchName: string;
+  rgBranchId: string | null;
+  rgBranchName: string | null;
+  sourceStock: number;
+  targetStock: number | null;
+  stockDiff: number | null;
+  lastUpdatedAt: string | null;
+  mappingStatus: CarMappingStatus;
+  branchConfirmed: boolean;
+  carConfirmed: boolean;
+  proposedAction: 'update' | 'no_change' | 'blocked_unconfirmed' | 'blocked_write_unconfirmed';
+  proposedReason: string;
+  dataSource: DataSourceProvenance;
+}
+
+export interface SyncAuditChange {
+  id: string;
+  runId: string;
+  recordedAt: string;
+  branchId: string;
+  branchName: string;
+  carId: string;
+  carName: string;
+  oldValue: number;
+  newValue: number;
+  rolledBack: boolean;
+  rolledBackAt: string | null;
+  mode: OperationMode;
+  verifiedByReadBack: boolean;
+}
+
+export interface SyncCheckpoint {
+  autoSyncEnabled: boolean;
+  paused: boolean;
+  intervalMinutes: number;
+  cronSchedule: string;
+  lastRunAt: string | null;
+  lastSuccessfulSyncAt: string | null;
+  nextScheduledAt: string | null;
+  lastCheckpointCursor: string | null;
+  incrementalSince: string | null;
+  inProgress: boolean;
+  lockOwner: string | null;
+  lastTrigger: 'manual' | 'cron' | 'extension' | 'none';
+  lastError: string | null;
+}
+
+export interface PlatformAuthStatusSnapshot {
+  service: PlatformId;
+  label: string;
+  baseUrl: string;
+  configured: boolean;
+  credentialSource: 'env' | 'runtime_memory' | 'none';
+  authScheme: AuthScheme;
+  customHeaderName: string | null;
+  tokenHintMasked: string;
+  hasSessionCookie: boolean;
+  tokenFormatValid: boolean;
+  formatWarning: string | null;
+  tokenExpiredAlert: boolean;
+  lastAuthStatus: ConnectionState;
+  lastHttpStatus: number | null;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+}
+
+export interface ApiHealthSnapshot {
+  id: string;
+  service: PlatformId;
+  method: string;
+  endpointUrl: string;
+  httpStatus: number | null;
+  category: string;
+  ok: boolean;
+  latencyMs: number;
+  pagesFetched: number;
+  itemsFetched: number;
+  checkedAt: string;
+  summary: string;
+}
+
+export interface StructuredErrorLog {
+  id: string;
+  timestamp: string;
+  service: PlatformId | 'system';
+  method: string;
+  endpoint: string;
+  httpStatus: number | null;
+  category: string;
+  message: string;
+  resolutionHint: string;
 }
 
 export interface SyncReportRow {

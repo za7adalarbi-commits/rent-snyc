@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  ApiHealthSnapshot,
   BranchMapping,
   BranchRecord,
   CarMapping,
@@ -7,6 +8,11 @@ import type {
   ConnectionState,
   InventoryRecord,
   OperationLogEntry,
+  PlatformAuthStatusSnapshot,
+  PlatformId,
+  StructuredErrorLog,
+  SyncAuditChange,
+  SyncCheckpoint,
   SyncReportRow,
   SyncRunSummary,
   SynonymEntry,
@@ -22,8 +28,10 @@ import {
   SANDBOX_RG_INVENTORY,
 } from '../core/seedData';
 import { DEFAULT_SYNONYMS } from '../core/matching';
-import { sanitizeMessage } from '../core/syncEngine';
+import { applyRollbackToInventory, sanitizeMessage } from '../core/syncEngine';
 import { PLATFORM_PROFILES, buildValidatedApiUrl } from '../core/urlBuilder';
+import { getAllPlatformAuthStatuses } from './authManager';
+import type { PlatformPullResult } from './platformPullers';
 import {
   createSupabaseServiceClient,
   createSupabaseUserClient,
@@ -83,8 +91,10 @@ export interface CloudUserSettings {
   autoSyncIntervalMinutes: number;
   maqamBaseUrl: string;
   maqamEndpointPath: string;
+  maqamBranchesPath?: string;
   rgBaseUrl: string;
   rgReadPath: string;
+  rgBranchesPath?: string;
   rgUpdatePath: string;
   rgUpdateMethod: 'PUT' | 'PATCH' | 'POST';
   rgDocsConfirmed: boolean;
@@ -108,6 +118,11 @@ export interface CloudWorkspaceSnapshot {
   synonyms: SynonymEntry[];
   syncHistory: SyncRunSummary[];
   logs: OperationLogEntry[];
+  syncCheckpoint: SyncCheckpoint;
+  auditChanges: SyncAuditChange[];
+  apiHealthHistory: ApiHealthSnapshot[];
+  errorLogs: StructuredErrorLog[];
+  authStatus: Record<PlatformId, PlatformAuthStatusSnapshot>;
 }
 
 // Strict Security Guard: NEVER accept Maqam/Rental Gate API tokens or cookies on Vercel/Supabase!
@@ -253,6 +268,10 @@ interface LocalUserWorkspace {
   synonyms: SynonymEntry[];
   syncHistory: SyncRunSummary[];
   logs: OperationLogEntry[];
+  syncCheckpoint: SyncCheckpoint;
+  auditChanges: SyncAuditChange[];
+  apiHealthHistory: ApiHealthSnapshot[];
+  errorLogs: StructuredErrorLog[];
 }
 
 interface LocalMemoryDb {
@@ -263,6 +282,24 @@ interface LocalMemoryDb {
   deviceByHash: Map<string, string>;
 }
 
+function createDefaultCheckpoint(): SyncCheckpoint {
+  return {
+    autoSyncEnabled: true,
+    paused: false,
+    intervalMinutes: 15,
+    cronSchedule: '*/15 * * * *',
+    lastRunAt: null,
+    lastSuccessfulSyncAt: null,
+    nextScheduledAt: new Date(Date.now() + 15 * 60000).toISOString(),
+    lastCheckpointCursor: null,
+    incrementalSince: null,
+    inProgress: false,
+    lockOwner: null,
+    lastTrigger: 'none',
+    lastError: null,
+  };
+}
+
 function createDefaultWorkspace(displayName: string): LocalUserWorkspace {
   const now = new Date().toISOString();
   return {
@@ -271,8 +308,10 @@ function createDefaultWorkspace(displayName: string): LocalUserWorkspace {
       autoSyncIntervalMinutes: 15,
       maqamBaseUrl: DEFAULT_MAQAM_BASE_URL,
       maqamEndpointPath: '/cars/admin-filter/availability-count',
+      maqamBranchesPath: '',
       rgBaseUrl: DEFAULT_RG_BASE_URL,
       rgReadPath: '/cars/search',
+      rgBranchesPath: '',
       rgUpdatePath: '',
       rgUpdateMethod: 'PUT',
       rgDocsConfirmed: false,
@@ -291,13 +330,17 @@ function createDefaultWorkspace(displayName: string): LocalUserWorkspace {
     syncHistory: [],
     logs: [
       {
-        id: `log-boot-${Date.now()}`,
+        id: `log-boot-${crypto.randomUUID()}`,
         timestamp: now,
         level: 'info',
         message:
-          'تم تفعيل لوحة التحكم السحابية. تبقى توكنات المقام وRental Gate محلياً داخل إضافة Chrome على كل جهاز ولا تُرسل إلى الخادم أبداً.',
+          'تم تفعيل نظام التكامل المتكامل بين المقام وRental Gate. البيانات المعروضة مبدئياً هي بيانات معاينة محلية لحين تفعيل بيانات الاعتماد على الخادم.',
       },
     ],
+    syncCheckpoint: createDefaultCheckpoint(),
+    auditChanges: [],
+    apiHealthHistory: [],
+    errorLogs: [],
   };
 }
 
@@ -653,6 +696,14 @@ export async function getWorkspaceForUser(
         level: l.level,
         message: l.message,
       })),
+      syncCheckpoint: createDefaultCheckpoint(),
+      auditChanges: [],
+      apiHealthHistory: [],
+      errorLogs: [],
+      authStatus: getAllPlatformAuthStatuses(user.id, {
+        maqam: settings.maqamBaseUrl,
+        rentalgate: settings.rgBaseUrl,
+      }),
     };
   }
 
@@ -684,6 +735,14 @@ export async function getWorkspaceForUser(
     synonyms: ws.synonyms,
     syncHistory: ws.syncHistory,
     logs: ws.logs,
+    syncCheckpoint: ws.syncCheckpoint,
+    auditChanges: ws.auditChanges,
+    apiHealthHistory: ws.apiHealthHistory,
+    errorLogs: ws.errorLogs,
+    authStatus: getAllPlatformAuthStatuses(user.id, {
+      maqam: ws.settings.maqamBaseUrl,
+      rentalgate: ws.settings.rgBaseUrl,
+    }),
   };
 }
 
@@ -754,7 +813,7 @@ export async function createPairedDevice(
   const ws = db.workspaces.get(user.id);
   if (ws) {
     ws.logs.unshift({
-      id: `log-${Date.now()}`,
+      id: `log-dev-${crypto.randomUUID()}`,
       timestamp: now,
       level: 'info',
       message: `تم إنشاء مفتاح ربط جديد للجهاز: ${cleanName}`,
@@ -1091,6 +1150,35 @@ export async function recordSyncReport(
   if (!ws) return;
   ws.syncHistory = [safeSummary, ...ws.syncHistory].slice(0, 50);
   if (updatedRgInventory && !safeSummary.isDryRun) {
+    // Phase 8: Record old_value and new_value audit trail before updating RG inventory
+    const branchIdByName = new Map(ws.rgBranches.map((b) => [b.name, b.id]));
+    const carIdByName = new Map(ws.rgCars.map((c) => [c.name, c.id]));
+    const newAudits: SyncAuditChange[] = [];
+    for (const row of safeRows) {
+      if (row.status === 'updated' && row.previousRgCount !== null && row.newMaqamCount !== null) {
+        const matchedInv = ws.rgInventory.find(
+          (inv) => inv.carName === row.rgCarName && inv.branchName === row.branchName
+        );
+        newAudits.push({
+          id: `aud-${crypto.randomUUID()}`,
+          runId: safeSummary.runId,
+          recordedAt: row.timestamp,
+          branchId: matchedInv?.branchId || branchIdByName.get(row.branchName) || row.branchName,
+          branchName: row.branchName,
+          carId: matchedInv?.carId || carIdByName.get(row.rgCarName) || row.rgCarName,
+          carName: row.rgCarName,
+          oldValue: row.previousRgCount,
+          newValue: row.newMaqamCount,
+          rolledBack: false,
+          rolledBackAt: null,
+          mode: safeSummary.mode,
+          verifiedByReadBack: row.verifiedByReadBack,
+        });
+      }
+    }
+    if (newAudits.length > 0) {
+      ws.auditChanges = [...newAudits, ...ws.auditChanges].slice(0, 200);
+    }
     ws.rgInventory = updatedRgInventory;
   }
   if (safeSummary.isSingleCarTest && safeSummary.updatedCount > 0 && safeSummary.errorCount === 0) {
@@ -1100,8 +1188,14 @@ export async function recordSyncReport(
       ? `${first.rgCarName} (${first.branchName}): تم التحديث من ${first.previousRgCount} إلى ${first.newMaqamCount} وتم التحقق بإعادة القراءة.`
       : 'تم اجتياز اختبار السيارة الواحدة.';
   }
+  ws.syncCheckpoint.lastRunAt = safeSummary.finishedAt;
+  if (safeSummary.errorCount === 0) {
+    ws.syncCheckpoint.lastSuccessfulSyncAt = safeSummary.finishedAt;
+    ws.syncCheckpoint.incrementalSince = safeSummary.finishedAt;
+    ws.syncCheckpoint.lastError = null;
+  }
   ws.logs.unshift({
-    id: `log-${Date.now()}`,
+    id: `log-sync-${crypto.randomUUID()}`,
     timestamp: safeSummary.finishedAt,
     level: safeSummary.errorCount > 0 ? 'warning' : 'success',
     message: `(${deviceInfo.deviceName || 'لوحة التحكم'}) ${safeSummary.isDryRun ? 'معاينة Dry Run' : safeSummary.isSingleCarTest ? 'اختبار سيارة واحدة' : 'مزامنة'}: تحديث ${safeSummary.updatedCount} · بدون تغيير ${safeSummary.unchangedCount} · أخطاء ${safeSummary.errorCount}`,
@@ -1119,3 +1213,209 @@ export async function recordSyncReport(
     }
   }
 }
+
+/**
+ * Records an API health probe snapshot and optional structured error log (zero secrets).
+ */
+export function recordApiHealthSnapshot(
+  userId: string,
+  snapshot: ApiHealthSnapshot,
+  errorLog?: StructuredErrorLog | null
+): void {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return;
+  ws.apiHealthHistory = [snapshot, ...ws.apiHealthHistory].slice(0, 60);
+  if (errorLog) {
+    ws.errorLogs = [errorLog, ...ws.errorLogs].slice(0, 100);
+  }
+}
+
+/**
+ * Phase 2, 3 & 8: Applies a paginated pull result for a single platform (maqam OR rentalgate).
+ * STRICT DATA PROTECTION:
+ * - If pullResult.ok === false, NEVER deletes or clears existing branches/cars/inventory.
+ * - Failure on one platform NEVER impacts the other platform's records.
+ */
+export function applyPlatformPullResult(
+  userId: string,
+  pullResult: PlatformPullResult
+): { updated: boolean; preservedExisting: boolean } {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return { updated: false, preservedExisting: true };
+
+  const healthSnap: ApiHealthSnapshot = {
+    id: `hlth-${pullResult.service}-${crypto.randomUUID()}`,
+    service: pullResult.service,
+    method: 'GET',
+    endpointUrl: pullResult.validatedUrl || PLATFORM_PROFILES[pullResult.service].defaultBaseUrl,
+    httpStatus: pullResult.httpStatus || null,
+    category: pullResult.errorCategory,
+    ok: pullResult.ok,
+    latencyMs: pullResult.latencyMs,
+    pagesFetched: pullResult.pagesFetched,
+    itemsFetched: pullResult.cars.length,
+    checkedAt: pullResult.checkedAt,
+    summary: pullResult.ok
+      ? `تم سحب ${pullResult.branches.length} فرع و${pullResult.cars.length} سيارة عبر ${pullResult.pagesFetched} صفحة.`
+      : pullResult.errorMessage || `فشل السحب برمز HTTP ${pullResult.httpStatus}`,
+  };
+
+  const errLog: StructuredErrorLog | null = pullResult.ok
+    ? null
+    : {
+        id: `err-${pullResult.service}-${crypto.randomUUID()}`,
+        timestamp: pullResult.checkedAt,
+        service: pullResult.service,
+        method: 'GET',
+        endpoint: pullResult.validatedUrl || '/',
+        httpStatus: pullResult.httpStatus || null,
+        category: pullResult.errorCategory,
+        message: sanitizeMessage(pullResult.errorMessage || 'تعذر سحب البيانات', []),
+        resolutionHint:
+          pullResult.errorCategory === 'auth_error'
+            ? 'تحقق من التوكن وآلية المصادقة من قسم «إعدادات المصادقة» ثم أعد الاختبار. لم تُحذف أي بيانات سابقة.'
+            : 'تحقق من المسار والاتصال بالشبكة. جميع البيانات السابقة محفوظة دون حذف.',
+      };
+
+  recordApiHealthSnapshot(userId, healthSnap, errLog);
+
+  if (!pullResult.ok || pullResult.preserveExistingData) {
+    ws.logs.unshift({
+      id: `log-pull-fail-${pullResult.service}-${crypto.randomUUID()}`,
+      timestamp: pullResult.checkedAt,
+      level: 'error',
+      message: `[${PLATFORM_PROFILES[pullResult.service].labelAr}] فشل سحب البيانات (${pullResult.errorCategory}) — تم الحفاظ على جميع الفروع والسيارات السابقة دون حذف.`,
+    });
+    return { updated: false, preservedExisting: true };
+  }
+
+  if (pullResult.service === 'maqam') {
+    if (pullResult.branches.length > 0) ws.maqamBranches = pullResult.branches;
+    if (pullResult.cars.length > 0) ws.maqamCars = pullResult.cars;
+    if (pullResult.inventory.length > 0) ws.maqamInventory = pullResult.inventory;
+  } else {
+    if (pullResult.branches.length > 0) ws.rgBranches = pullResult.branches;
+    if (pullResult.cars.length > 0) ws.rgCars = pullResult.cars;
+    if (pullResult.inventory.length > 0) ws.rgInventory = pullResult.inventory;
+  }
+
+  ws.logs.unshift({
+    id: `log-pull-ok-${pullResult.service}-${crypto.randomUUID()}`,
+    timestamp: pullResult.checkedAt,
+    level: 'success',
+    message: `[${PLATFORM_PROFILES[pullResult.service].labelAr}] تم سحب ${pullResult.branches.length} فرع و${pullResult.cars.length} سيارة عبر ${pullResult.pagesFetched} صفحة بنجاح (بيانات حية).`,
+  });
+
+  return { updated: true, preservedExisting: false };
+}
+
+/**
+ * Phase 7: Update scheduler/checkpoint settings (start, pause, interval, incremental cursor).
+ */
+export function updateSyncCheckpoint(
+  userId: string,
+  patch: Partial<SyncCheckpoint>
+): SyncCheckpoint {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return createDefaultCheckpoint();
+  ws.syncCheckpoint = {
+    ...ws.syncCheckpoint,
+    ...patch,
+  };
+  if (patch.intervalMinutes) {
+    ws.settings.autoSyncIntervalMinutes = patch.intervalMinutes;
+  }
+  if (!ws.syncCheckpoint.paused && ws.syncCheckpoint.autoSyncEnabled) {
+    ws.syncCheckpoint.nextScheduledAt = new Date(
+      Date.now() + ws.syncCheckpoint.intervalMinutes * 60000
+    ).toISOString();
+  }
+  return ws.syncCheckpoint;
+}
+
+/**
+ * Phase 7: Single-flight distributed-style lock preventing concurrent sync on the same workspace.
+ */
+export function acquireWorkspaceSyncLock(userId: string, owner: string): boolean {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return false;
+  if (ws.syncCheckpoint.inProgress) return false;
+  ws.syncCheckpoint.inProgress = true;
+  ws.syncCheckpoint.lockOwner = owner;
+  return true;
+}
+
+export function releaseWorkspaceSyncLock(userId: string): void {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) return;
+  ws.syncCheckpoint.inProgress = false;
+  ws.syncCheckpoint.lockOwner = null;
+}
+
+/**
+ * Phase 8: Rollback / Restore previously recorded inventory updates back to `oldValue`.
+ * Never touches bookings, customers, or unconfirmed records.
+ */
+export function executeSafeRollback(
+  userId: string,
+  target: { changeId?: string; runId?: string }
+): { ok: boolean; restoredCount: number; message: string } {
+  const db = getLocalDb();
+  const ws = db.workspaces.get(userId);
+  if (!ws) {
+    return { ok: false, restoredCount: 0, message: 'مساحة العمل غير موجودة.' };
+  }
+
+  const candidates = ws.auditChanges.filter((c) => {
+    if (c.rolledBack) return false;
+    if (target.changeId) return c.id === target.changeId;
+    if (target.runId) return c.runId === target.runId;
+    return false;
+  });
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      restoredCount: 0,
+      message: 'لا توجد تعديلات قابلة للاستعادة لهذا السجل (ربما تمت استعادتها مسبقاً).',
+    };
+  }
+
+  const { restoredInventory, restoredCount, restoredIds } = applyRollbackToInventory(
+    ws.rgInventory,
+    candidates
+  );
+
+  const now = new Date().toISOString();
+  const idSet = new Set(restoredIds);
+  ws.rgInventory = restoredInventory;
+  ws.auditChanges = ws.auditChanges.map((c) =>
+    idSet.has(c.id) ? { ...c, rolledBack: true, rolledBackAt: now } : c
+  );
+
+  ws.logs.unshift({
+    id: `log-rollback-${crypto.randomUUID()}`,
+    timestamp: now,
+    level: 'warning',
+    message: `تم تنفيذ استعادة آمنة (Rollback) لعدد ${restoredCount} سجل مخزون إلى القيم السابقة (old_value) دون المساس بالحجوزات أو العملاء.`,
+  });
+
+  return {
+    ok: true,
+    restoredCount,
+    message: `تمت استعادة ${restoredCount} سجل مخزون إلى القيمة السابقة بنجاح.`,
+  };
+}
+
+/**
+ * Returns active local user IDs for background cron evaluation.
+ */
+export function listLocalWorkspaceUserIds(): string[] {
+  return Array.from(getLocalDb().workspaces.keys());
+}
+

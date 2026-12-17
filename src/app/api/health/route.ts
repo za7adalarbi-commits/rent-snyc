@@ -5,11 +5,13 @@ export async function GET() {
   const sb = getSupabaseConfig();
   return NextResponse.json({
     ok: true,
-    service: 'Maqam – Rental Gate Inventory Sync',
-    version: '2.0.0',
+    service: 'Al Maqam ↔ Rental Gate Inventory Integration',
+    version: '3.0.0',
     storageMode: sb.configured ? 'supabase' : 'local',
     supabaseConfigured: sb.configured,
-    vercelCronUsed: false,
-    tokenStoragePolicy: 'chrome-extension-local-only',
+    backendCronEnabled: true,
+    backendCronSchedule: '*/15 * * * *',
+    tokenStoragePolicy: 'server-only-env-and-runtime-memory',
+    platforms: ['maqam', 'rentalgate'],
   });
 }

@@ -1,9 +1,9 @@
 -- ============================================================================
--- Maqam – Rental Gate Inventory Sync | Supabase PostgreSQL Schema + RLS
+-- Al Maqam ↔ Rental Gate Inventory Integration | Supabase PostgreSQL Schema + RLS
 -- ============================================================================
 -- سياسة الأمان الإلزامية:
--- لا توجد أي أعمدة لتخزين توكنات المقام أو Rental Gate في قاعدة البيانات.
--- تبقى التوكنات محلياً داخل إضافة Chrome (chrome.storage.local) على جهاز المستخدم فقط.
+-- لا توجد أي أعمدة لتخزين توكنات أو Cookies لمنصة المقام أو Rental Gate في قاعدة البيانات.
+-- تُدار بيانات المصادقة حصرياً عبر متغيرات البيئة على الخادم (Server-Only Env Vars).
 -- جميع الجداول محمية بـ Row Level Security (RLS) بحيث لا يرى كل مستخدم إلا بياناته.
 -- ============================================================================
 
@@ -14,10 +14,12 @@ create table if not exists public.user_settings (
   user_id uuid primary key references auth.users(id) on delete cascade,
   display_name text not null default '',
   auto_sync_interval_minutes integer not null default 15 check (auto_sync_interval_minutes >= 5 and auto_sync_interval_minutes <= 1440),
-  maqam_base_url text not null default 'https://elmakam.net/api/',
-  maqam_endpoint_path text not null default 'cars/admin-filter/availability-count',
-  rg_base_url text not null default 'https://api.rentalgate.net/api/',
-  rg_read_path text not null default '',
+  maqam_base_url text not null default 'https://elmakam.net/api',
+  maqam_endpoint_path text not null default '/cars/admin-filter/availability-count',
+  maqam_branches_path text not null default '',
+  rg_base_url text not null default 'https://api.rentalgate.net/api',
+  rg_read_path text not null default '/cars/search',
+  rg_branches_path text not null default '',
   rg_update_path text not null default '',
   rg_update_method text not null default 'PUT' check (rg_update_method in ('PUT', 'PATCH', 'POST')),
   rg_docs_confirmed boolean not null default false,
@@ -46,7 +48,72 @@ create table if not exists public.connected_devices (
 
 create index if not exists idx_connected_devices_user on public.connected_devices(user_id);
 
--- 3. مطابقة الفروع
+-- 3. فروع المنصتين بشكل مستقل ومنفصل حسب المصدر (Phase 2)
+create table if not exists public.platform_branches (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  platform text not null check (platform in ('maqam', 'rentalgate')),
+  external_branch_id text not null,
+  name_ar text,
+  name_en text,
+  city text,
+  address text,
+  status text,
+  company_id text,
+  company_name text,
+  contact_phone text,
+  contact_email text,
+  data_source text not null default 'live_api' check (data_source in ('live_api', 'preview_seed')),
+  raw_payload jsonb,
+  last_synced_at timestamptz not null default now(),
+  unique(user_id, platform, external_branch_id)
+);
+
+create index if not exists idx_platform_branches_user_platform on public.platform_branches(user_id, platform);
+
+-- 4. سيارات المنصتين بجميع التفاصيل والحقول الديناميكية ومصدر كل حقل (Phase 3)
+create table if not exists public.platform_cars (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  platform text not null check (platform in ('maqam', 'rentalgate')),
+  external_car_id text not null,
+  external_branch_id text,
+  branch_name text,
+  company_id text,
+  company_name text,
+  brand text,
+  model text,
+  model_year text,
+  name_ar text,
+  name_en text,
+  category text,
+  car_type text,
+  transmission text,
+  fuel_type text,
+  seats integer,
+  doors integer,
+  color text,
+  plate_number text,
+  daily_price numeric(12, 2),
+  weekly_price numeric(12, 2),
+  monthly_price numeric(12, 2),
+  availability text,
+  current_stock integer,
+  new_stock integer,
+  description text,
+  images jsonb not null default '[]'::jsonb,
+  active_status text,
+  field_provenance jsonb not null default '{}'::jsonb,
+  raw_payload jsonb,
+  data_source text not null default 'live_api' check (data_source in ('live_api', 'preview_seed')),
+  source_updated_at timestamptz,
+  last_synced_at timestamptz not null default now(),
+  unique(user_id, platform, external_car_id)
+);
+
+create index if not exists idx_platform_cars_user_platform on public.platform_cars(user_id, platform);
+
+-- 5. مطابقة الفروع (لا تعتمد على تشابه الاسم وحده: تدعم المعرف الرسمي والشركة والمدينة والعنوان)
 create table if not exists public.branch_mappings (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
@@ -54,6 +121,12 @@ create table if not exists public.branch_mappings (
   maqam_branch_name text not null,
   rg_branch_id text not null,
   rg_branch_name text not null,
+  official_link_id text,
+  company_name text,
+  city text,
+  match_basis text not null default 'manual_verified' check (match_basis in ('official_id', 'company_city_address', 'manual_verified', 'unmatched')),
+  confidence_score integer not null default 100 check (confidence_score >= 0 and confidence_score <= 100),
+  match_reason text not null default '',
   confirmed boolean not null default false,
   updated_at timestamptz not null default now(),
   unique(user_id, maqam_branch_id)
@@ -61,7 +134,7 @@ create table if not exists public.branch_mappings (
 
 create index if not exists idx_branch_mappings_user on public.branch_mappings(user_id);
 
--- 4. مطابقة أسماء وفئات السيارات
+-- 6. مطابقة أسماء وفئات السيارات بالحالات الخمس (Matched / Unmatched / Possible Match / Conflict / Needs Review)
 create table if not exists public.car_mappings (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
@@ -73,6 +146,11 @@ create table if not exists public.car_mappings (
   rg_car_name text not null,
   rg_year text,
   rg_category text,
+  status text not null default 'Needs Review' check (status in ('Matched', 'Unmatched', 'Possible Match', 'Conflict', 'Needs Review')),
+  official_link_id text,
+  company_id text,
+  branch_id text,
+  rejected boolean not null default false,
   confirmed boolean not null default false,
   confidence_score integer not null default 100 check (confidence_score >= 0 and confidence_score <= 100),
   match_reason text not null default '',
@@ -82,7 +160,7 @@ create table if not exists public.car_mappings (
 
 create index if not exists idx_car_mappings_user on public.car_mappings(user_id);
 
--- 5. قاموس مرادفات أسماء السيارات (عربي / إنجليزي)
+-- 7. قاموس مرادفات أسماء السيارات (عربي / إنجليزي)
 create table if not exists public.car_synonyms (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
@@ -92,12 +170,31 @@ create table if not exists public.car_synonyms (
   unique(user_id, canonical)
 );
 
--- 6. سجل المزامنات التاريخي
+-- 8. حالة الجدولة ونقطة الاستئناف (Sync Checkpoints & Distributed Lock — Phase 7)
+create table if not exists public.sync_checkpoints (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  auto_sync_enabled boolean not null default true,
+  paused boolean not null default false,
+  interval_minutes integer not null default 15 check (interval_minutes >= 5 and interval_minutes <= 1440),
+  cron_schedule text not null default '*/15 * * * *',
+  last_run_at timestamptz,
+  last_successful_sync_at timestamptz,
+  next_scheduled_at timestamptz,
+  last_checkpoint_cursor text,
+  incremental_since timestamptz,
+  in_progress boolean not null default false,
+  lock_owner text,
+  last_trigger text not null default 'none' check (last_trigger in ('manual', 'cron', 'extension', 'none')),
+  last_error text,
+  updated_at timestamptz not null default now()
+);
+
+-- 9. سجل المزامنات التاريخي
 create table if not exists public.sync_runs (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
   device_id uuid references public.connected_devices(id) on delete set null,
-  device_name text not null default 'Chrome Extension',
+  device_name text not null default 'Backend Cron / Dashboard',
   started_at timestamptz not null,
   finished_at timestamptz not null,
   is_dry_run boolean not null default false,
@@ -113,7 +210,7 @@ create table if not exists public.sync_runs (
 
 create index if not exists idx_sync_runs_user_created on public.sync_runs(user_id, created_at desc);
 
--- 7. نتائج التحديثات التفصيلية لكل سيارة في كل مزامنة
+-- 10. نتائج التحديثات التفصيلية لكل سيارة في كل مزامنة
 create table if not exists public.sync_results (
   id uuid primary key default gen_random_uuid(),
   run_id uuid not null references public.sync_runs(id) on delete cascade,
@@ -144,7 +241,62 @@ create table if not exists public.sync_results (
 create index if not exists idx_sync_results_run on public.sync_results(run_id);
 create index if not exists idx_sync_results_user on public.sync_results(user_id, recorded_at desc);
 
--- 8. تاريخ العمليات والأخطاء (منقّح دائماً من أي توكنات)
+-- 11. سجل تغييرات القيم القديمة والجديدة ودعم الاستعادة (Rollback / Audit — Phase 8)
+create table if not exists public.sync_audit_changes (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  run_id text not null,
+  branch_id text not null,
+  branch_name text not null,
+  car_id text not null,
+  car_name text not null,
+  old_value integer not null,
+  new_value integer not null,
+  rolled_back boolean not null default false,
+  rolled_back_at timestamptz,
+  mode text not null default 'sandbox' check (mode in ('sandbox', 'live')),
+  verified_by_read_back boolean not null default false,
+  recorded_at timestamptz not null default now()
+);
+
+create index if not exists idx_sync_audit_changes_user on public.sync_audit_changes(user_id, recorded_at desc);
+
+-- 12. لقطات صحة واجهات API (API Health — Phase 9)
+create table if not exists public.api_health_snapshots (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  service text not null check (service in ('maqam', 'rentalgate')),
+  method text not null default 'GET',
+  endpoint_url text not null,
+  http_status integer,
+  category text not null default 'none',
+  ok boolean not null default false,
+  latency_ms integer not null default 0,
+  pages_fetched integer not null default 0,
+  items_fetched integer not null default 0,
+  summary text not null default '',
+  checked_at timestamptz not null default now()
+);
+
+create index if not exists idx_api_health_user on public.api_health_snapshots(user_id, checked_at desc);
+
+-- 13. سجل الأخطاء المهيكلة والمنقّحة (Error Logs — Phase 9)
+create table if not exists public.error_logs (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  service text not null check (service in ('maqam', 'rentalgate', 'system')),
+  method text not null default 'GET',
+  endpoint text not null default '/',
+  http_status integer,
+  category text not null default 'server_error',
+  message text not null,
+  resolution_hint text not null default '',
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_error_logs_user on public.error_logs(user_id, created_at desc);
+
+-- 14. تاريخ العمليات العام (منقّح دائماً من أي توكنات)
 create table if not exists public.operation_logs (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
@@ -157,22 +309,33 @@ create table if not exists public.operation_logs (
 create index if not exists idx_operation_logs_user on public.operation_logs(user_id, created_at desc);
 
 -- ============================================================================
--- تفعيل Row Level Security (RLS) على جميع الجداول
+-- تفعيل Row Level Security (RLS) على جميع الجداول (14 جدولاً)
 -- ============================================================================
 alter table public.user_settings enable row level security;
 alter table public.connected_devices enable row level security;
+alter table public.platform_branches enable row level security;
+alter table public.platform_cars enable row level security;
 alter table public.branch_mappings enable row level security;
 alter table public.car_mappings enable row level security;
 alter table public.car_synonyms enable row level security;
+alter table public.sync_checkpoints enable row level security;
 alter table public.sync_runs enable row level security;
 alter table public.sync_results enable row level security;
+alter table public.sync_audit_changes enable row level security;
+alter table public.api_health_snapshots enable row level security;
+alter table public.error_logs enable row level security;
 alter table public.operation_logs enable row level security;
 
--- سياسات الحماية: كل مستخدم مسجّل يدير بياناته فقط (auth.uid() = user_id)
 create policy "Users manage own settings" on public.user_settings
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
 create policy "Users manage own devices" on public.connected_devices
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Users manage own platform branches" on public.platform_branches
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Users manage own platform cars" on public.platform_cars
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
 create policy "Users manage own branch mappings" on public.branch_mappings
@@ -184,10 +347,22 @@ create policy "Users manage own car mappings" on public.car_mappings
 create policy "Users manage own car synonyms" on public.car_synonyms
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
+create policy "Users manage own sync checkpoints" on public.sync_checkpoints
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
 create policy "Users read/insert own sync runs" on public.sync_runs
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
 create policy "Users read/insert own sync results" on public.sync_results
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Users manage own sync audit changes" on public.sync_audit_changes
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Users manage own api health snapshots" on public.api_health_snapshots
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create policy "Users manage own error logs" on public.error_logs
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
 create policy "Users read/insert own operation logs" on public.operation_logs

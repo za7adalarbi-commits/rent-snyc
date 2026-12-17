@@ -1,4 +1,12 @@
-import type { CarRecord, SynonymEntry } from './types';
+import type {
+  BranchMapping,
+  BranchMatchBasis,
+  BranchRecord,
+  CarMapping,
+  CarMappingStatus,
+  CarRecord,
+  SynonymEntry,
+} from './types';
 
 export const DEFAULT_SYNONYMS: SynonymEntry[] = [
   { id: 'syn-toyota', canonical: 'toyota', aliases: ['تويوتا', 'تيوتا', 'toyota'] },
@@ -112,7 +120,6 @@ export function extractCanonicalTokens(
   const combinedText = [text, ...extraAliases].filter(Boolean).join(' ');
   let normalized = normalizeVehicleText(combinedText);
 
-  // Apply multi-word synonyms first (sorted by alias length descending)
   const aliasPairs: Array<{ alias: string; canonical: string }> = [];
   for (const entry of synonyms) {
     const canonical = normalizeVehicleText(entry.canonical);
@@ -143,7 +150,6 @@ export function extractCanonicalTokens(
   const out = new Set<string>();
 
   for (const token of rawTokens) {
-    // Exclude 4-digit model years from model-name tokens (checked separately!)
     if (/^(20\d{2}|19\d{2})$/.test(token)) continue;
     const mapped = singleAliasMap.get(token) ?? token;
     if (STOP_WORDS.has(mapped) || STOP_WORDS.has(token)) continue;
@@ -162,36 +168,45 @@ export interface CarMatchSuggestion {
   score: number; // 0..100
   yearMatches: boolean | null; // null if one side lacks year
   categoryMatches: boolean | null;
+  specsConflict: boolean;
   reason: string;
 }
 
 /**
- * Ranks candidate Rental Gate cars for a Maqam car.
+ * Ranks candidate Rental Gate cars for a Maqam car using multi-attribute signals:
+ * 1) Official/exact ID, 2) Brand & Model & Synonyms, 3) Model Year, 4) Category & Specs (transmission/fuel/seats).
  * IMPORTANT: Suggestions are NEVER auto-confirmed.
- * Different model years severely penalize the score to prevent mismatching e.g. 2024 vs 2026.
  */
 export function suggestCarMatches(
   maqamCar: CarRecord,
   rgCars: CarRecord[],
   synonyms: SynonymEntry[]
 ): CarMatchSuggestion[] {
-  const mYear = extractModelYear(maqamCar.name, maqamCar.modelYear);
-  const mTokens = extractCanonicalTokens(maqamCar.name, synonyms, maqamCar.aliases);
+  const mText = [maqamCar.name, maqamCar.nameAr, maqamCar.nameEn, maqamCar.brand, maqamCar.model]
+    .filter(Boolean)
+    .join(' ');
+  const mYear = extractModelYear(mText, maqamCar.modelYear);
+  const mTokens = extractCanonicalTokens(mText, synonyms, maqamCar.aliases);
   const mCat = maqamCar.category ? normalizeVehicleText(maqamCar.category) : null;
+  const mBrand = maqamCar.brand ? extractCanonicalTokens(maqamCar.brand, synonyms)[0] ?? null : null;
+  const mModel = maqamCar.model ? extractCanonicalTokens(maqamCar.model, synonyms)[0] ?? null : null;
 
   const suggestions: CarMatchSuggestion[] = [];
 
   for (const rgCar of rgCars) {
-    // 1. Reliable exact ID match check (if numeric/UUID IDs are identical and non-empty)
     const exactIdMatch =
       Boolean(maqamCar.id && rgCar.id) &&
       maqamCar.id.trim().toLowerCase() === rgCar.id.trim().toLowerCase();
 
-    const rYear = extractModelYear(rgCar.name, rgCar.modelYear);
-    const rTokens = extractCanonicalTokens(rgCar.name, synonyms, rgCar.aliases);
+    const rText = [rgCar.name, rgCar.nameAr, rgCar.nameEn, rgCar.brand, rgCar.model]
+      .filter(Boolean)
+      .join(' ');
+    const rYear = extractModelYear(rText, rgCar.modelYear);
+    const rTokens = extractCanonicalTokens(rText, synonyms, rgCar.aliases);
     const rCat = rgCar.category ? normalizeVehicleText(rgCar.category) : null;
+    const rBrand = rgCar.brand ? extractCanonicalTokens(rgCar.brand, synonyms)[0] ?? null : null;
+    const rModel = rgCar.model ? extractCanonicalTokens(rgCar.model, synonyms)[0] ?? null : null;
 
-    // Overlap calculation
     const mSet = new Set(mTokens);
     const rSet = new Set(rTokens);
     let intersection = 0;
@@ -204,12 +219,35 @@ export function suggestCarMatches(
     const jaccard = union > 0 ? intersection / union : 0;
     const containment = minLen > 0 ? intersection / minLen : 0;
 
-    let score = Math.round((jaccard * 0.45 + containment * 0.55) * 75);
+    let score = Math.round((jaccard * 0.45 + containment * 0.55) * 70);
     const reasons: string[] = [];
+    let specsConflict = false;
 
     if (exactIdMatch) {
-      score = Math.min(100, score + 30);
-      reasons.push('تطابق المعرف');
+      score = Math.min(100, score + 35);
+      reasons.push('تطابق المعرف الرسمي');
+    }
+
+    if (mBrand && rBrand) {
+      if (mBrand === rBrand) {
+        score = Math.min(100, score + 8);
+        reasons.push(`تطابق الماركة (${mBrand})`);
+      } else {
+        score = Math.max(0, score - 25);
+        specsConflict = true;
+        reasons.push(`اختلاف الماركة (${mBrand} ≠ ${rBrand})`);
+      }
+    }
+
+    if (mModel && rModel) {
+      if (mModel === rModel) {
+        score = Math.min(100, score + 10);
+        reasons.push(`تطابق الموديل (${mModel})`);
+      } else {
+        score = Math.max(0, score - 25);
+        specsConflict = true;
+        reasons.push(`اختلاف الموديل (${mModel} ≠ ${rModel})`);
+      }
     }
 
     if (intersection > 0) {
@@ -224,7 +262,7 @@ export function suggestCarMatches(
         reasons.push(`نفس سنة الموديل (${mYear})`);
       } else {
         yearMatches = false;
-        // Strict safeguard: never promote mismatched years
+        specsConflict = true;
         score = Math.max(0, score - 45);
         reasons.push(`اختلاف سنة الموديل (${mYear} ≠ ${rYear})`);
       }
@@ -245,18 +283,201 @@ export function suggestCarMatches(
       }
     }
 
+    // Spec comparison (transmission, fuelType, seats) if present on both
+    if (maqamCar.transmission && rgCar.transmission) {
+      if (normalizeVehicleText(maqamCar.transmission) === normalizeVehicleText(rgCar.transmission)) {
+        score = Math.min(100, score + 3);
+      } else {
+        score = Math.max(0, score - 10);
+        specsConflict = true;
+        reasons.push('اختلاف ناقل الحركة');
+      }
+    }
+    if (maqamCar.seats && rgCar.seats && maqamCar.seats !== rgCar.seats) {
+      score = Math.max(0, score - 8);
+      specsConflict = true;
+      reasons.push(`اختلاف عدد المقاعد (${maqamCar.seats} ≠ ${rgCar.seats})`);
+    }
+
     if (score >= 30) {
       suggestions.push({
         rgCar,
         score,
         yearMatches,
         categoryMatches,
+        specsConflict,
         reason: reasons.join(' · ') || 'تشابه جزئي في الاسم',
       });
     }
   }
 
   return suggestions.sort((a, b) => b.score - a.score);
+}
+
+export interface EvaluatedCarMappingRow {
+  maqamCar: CarRecord;
+  existingMapping: CarMapping | null;
+  bestSuggestion: CarMatchSuggestion | null;
+  status: CarMappingStatus;
+  confidenceScore: number;
+  reason: string;
+  conflictDetail: string | null;
+  allowedForSync: boolean;
+}
+
+/**
+ * Phase 4 Car Mapping Engine:
+ * Evaluates every Maqam car into one of 5 explicit states:
+ * - Matched (confirmed & free of conflicts)
+ * - Conflict (duplicate RG target claimed by multiple Maqam cars OR year/brand conflict on an existing link)
+ * - Possible Match (strong suggestion >= 75% awaiting human approval)
+ * - Needs Review (moderate suggestion 40-74% or manually saved but unconfirmed)
+ * - Unmatched (no candidate or explicitly rejected)
+ * STRICT RULE: allowedForSync is true ONLY when status === 'Matched' AND confirmed === true AND !rejected.
+ */
+export function evaluateCarMappings(
+  maqamCars: CarRecord[],
+  rgCars: CarRecord[],
+  existingMappings: CarMapping[],
+  synonyms: SynonymEntry[]
+): EvaluatedCarMappingRow[] {
+  const mappingByMaqamId = new Map<string, CarMapping>();
+  const rgClaimants = new Map<string, string[]>();
+
+  for (const cm of existingMappings) {
+    mappingByMaqamId.set(cm.maqamCarId, cm);
+    if (cm.rgCarId && !cm.rejected) {
+      const list = rgClaimants.get(cm.rgCarId) ?? [];
+      list.push(cm.maqamCarId);
+      rgClaimants.set(cm.rgCarId, list);
+    }
+  }
+
+  const rgById = new Map(rgCars.map((c) => [c.id, c]));
+
+  return maqamCars.map((maqamCar) => {
+    const existing = mappingByMaqamId.get(maqamCar.id) ?? null;
+    const suggestions = suggestCarMatches(maqamCar, rgCars, synonyms);
+    const bestSuggestion = suggestions[0] ?? null;
+
+    if (existing?.rejected) {
+      return {
+        maqamCar,
+        existingMapping: existing,
+        bestSuggestion,
+        status: 'Unmatched',
+        confidenceScore: 0,
+        reason: 'تم رفض الربط يدوياً — مستبعد من التحديث',
+        conflictDetail: null,
+        allowedForSync: false,
+      };
+    }
+
+    if (existing && existing.rgCarId) {
+      const claimants = rgClaimants.get(existing.rgCarId) ?? [];
+      const linkedRg = rgById.get(existing.rgCarId);
+      const mYear = extractModelYear(maqamCar.name, maqamCar.modelYear);
+      const rYear = linkedRg ? extractModelYear(linkedRg.name, linkedRg.modelYear) : existing.rgYear;
+
+      if (claimants.length > 1) {
+        return {
+          maqamCar,
+          existingMapping: existing,
+          bestSuggestion,
+          status: 'Conflict',
+          confidenceScore: existing.confidenceScore,
+          reason: 'تعارض: نفس سيارة Rental Gate مرتبطة بأكثر من سيارة في المقام',
+          conflictDetail: `السيارة المستهدفة (${existing.rgCarName}) مرتبطة بـ ${claimants.length} سيارات في المقام.`,
+          allowedForSync: false,
+        };
+      }
+
+      if (mYear && rYear && mYear !== rYear) {
+        return {
+          maqamCar,
+          existingMapping: existing,
+          bestSuggestion,
+          status: 'Conflict',
+          confidenceScore: Math.min(existing.confidenceScore, 45),
+          reason: `تعارض سنة الموديل (${mYear} في المقام ≠ ${rYear} في Rental Gate)`,
+          conflictDetail: 'يُمنع تحديث المخزون عند اختلاف سنة الموديل حتى تصحيح الربط.',
+          allowedForSync: false,
+        };
+      }
+
+      if (existing.confirmed) {
+        return {
+          maqamCar,
+          existingMapping: existing,
+          bestSuggestion,
+          status: 'Matched',
+          confidenceScore: existing.confidenceScore,
+          reason: existing.matchReason || 'مطابقة مؤكدة يدوياً',
+          conflictDetail: null,
+          allowedForSync: true,
+        };
+      }
+
+      return {
+        maqamCar,
+        existingMapping: existing,
+        bestSuggestion,
+        status: 'Needs Review',
+        confidenceScore: existing.confidenceScore,
+        reason: existing.matchReason || 'ربط محفوظ غير مؤكد — يتطلب اعتماداً يدوياً',
+        conflictDetail: null,
+        allowedForSync: false,
+      };
+    }
+
+    if (bestSuggestion) {
+      if (bestSuggestion.specsConflict) {
+        return {
+          maqamCar,
+          existingMapping: null,
+          bestSuggestion,
+          status: 'Needs Review',
+          confidenceScore: bestSuggestion.score,
+          reason: `اقتراح يحتاج مراجعة (${bestSuggestion.reason})`,
+          conflictDetail: null,
+          allowedForSync: false,
+        };
+      }
+      if (bestSuggestion.score >= 75) {
+        return {
+          maqamCar,
+          existingMapping: null,
+          bestSuggestion,
+          status: 'Possible Match',
+          confidenceScore: bestSuggestion.score,
+          reason: `تطابق محتمل (${bestSuggestion.score}%): ${bestSuggestion.reason}`,
+          conflictDetail: null,
+          allowedForSync: false,
+        };
+      }
+      return {
+        maqamCar,
+        existingMapping: null,
+        bestSuggestion,
+        status: 'Needs Review',
+        confidenceScore: bestSuggestion.score,
+        reason: `تطابق جزئي يحتاج مراجعة (${bestSuggestion.score}%): ${bestSuggestion.reason}`,
+        conflictDetail: null,
+        allowedForSync: false,
+      };
+    }
+
+    return {
+      maqamCar,
+      existingMapping: null,
+      bestSuggestion: null,
+      status: 'Unmatched',
+      confidenceScore: 0,
+      reason: 'لا يوجد تطابق تلقائي في Rental Gate — اربط يدوياً أو اتركها مستبعدة',
+      conflictDetail: null,
+      allowedForSync: false,
+    };
+  });
 }
 
 function stripArabicDefiniteArticle(word: string): string {
@@ -268,7 +489,7 @@ function stripArabicDefiniteArticle(word: string): string {
 
 /**
  * Suggests best branch match between Maqam and Rental Gate branches
- * without auto-confirming.
+ * without auto-confirming. (Preserved signature for backward compatibility.)
  */
 export function suggestBranchMatch(
   maqamBranchName: string,
@@ -306,6 +527,108 @@ export function suggestBranchMatch(
     const score = Math.round((containment * 0.65 + dice * 0.35) * 100);
     if (score >= 40 && (!best || score > best.score)) {
       best = { id: rg.id, name: rg.name, score };
+    }
+  }
+
+  return best;
+}
+
+export interface StructuredBranchSuggestion {
+  rgBranch: BranchRecord;
+  score: number;
+  basis: BranchMatchBasis;
+  reason: string;
+}
+
+/**
+ * Phase 2 Structured Branch Matching:
+ * Evaluates official Branch ID, Company, City, Address, AND Arabic/English name —
+ * never relying solely on name similarity.
+ */
+export function suggestBranchMatchStructured(
+  maqamBranch: BranchRecord,
+  rgBranches: BranchRecord[]
+): StructuredBranchSuggestion | null {
+  let best: StructuredBranchSuggestion | null = null;
+
+  const mCity = maqamBranch.city ? normalizeVehicleText(maqamBranch.city) : '';
+  const mCompany = maqamBranch.companyName ? normalizeVehicleText(maqamBranch.companyName) : '';
+  const mAddress = maqamBranch.address ? normalizeVehicleText(maqamBranch.address) : '';
+  const mNameComposite = [maqamBranch.name, maqamBranch.nameAr, maqamBranch.nameEn]
+    .filter(Boolean)
+    .join(' ');
+
+  for (const rg of rgBranches) {
+    const reasons: string[] = [];
+    let score = 0;
+    let basis: BranchMatchBasis = 'company_city_address';
+
+    // 1. Official ID match
+    if (
+      maqamBranch.id &&
+      rg.id &&
+      maqamBranch.id.trim().toLowerCase() === rg.id.trim().toLowerCase()
+    ) {
+      return {
+        rgBranch: rg,
+        score: 100,
+        basis: 'official_id',
+        reason: `تطابق المعرف الرسمي للفرع (${rg.id})`,
+      };
+    }
+
+    // 2. City match (strong structural anchor; mismatched cities heavily penalized)
+    const rCity = rg.city ? normalizeVehicleText(rg.city) : '';
+    if (mCity && rCity) {
+      if (mCity === rCity || mCity.includes(rCity) || rCity.includes(mCity)) {
+        score += 35;
+        reasons.push(`نفس المدينة (${maqamBranch.city})`);
+      } else {
+        score -= 40;
+        reasons.push(`اختلاف المدينة (${maqamBranch.city} ≠ ${rg.city})`);
+      }
+    }
+
+    // 3. Company match
+    const rCompany = rg.companyName ? normalizeVehicleText(rg.companyName) : '';
+    if (mCompany && rCompany) {
+      if (mCompany === rCompany || mCompany.includes(rCompany) || rCompany.includes(mCompany)) {
+        score += 15;
+        reasons.push('نفس الشركة المشغلة');
+      }
+    }
+
+    // 4. Address overlap
+    const rAddress = rg.address ? normalizeVehicleText(rg.address) : '';
+    if (mAddress && rAddress) {
+      const mAddrTokens = new Set(mAddress.split(' ').filter((w) => w.length > 2));
+      const rAddrTokens = new Set(rAddress.split(' ').filter((w) => w.length > 2));
+      let addrCommon = 0;
+      for (const t of mAddrTokens) {
+        if (rAddrTokens.has(t)) addrCommon++;
+      }
+      if (addrCommon > 0) {
+        score += Math.min(20, addrCommon * 10);
+        reasons.push('تشابه العنوان');
+      }
+    }
+
+    // 5. Arabic + English name similarity (weighted max 35 pts, never sole factor when city conflicts)
+    const rNameComposite = [rg.name, rg.nameAr, rg.nameEn].filter(Boolean).join(' ');
+    const nameMatch = suggestBranchMatch(mNameComposite, [{ id: rg.id, name: rNameComposite }]);
+    if (nameMatch) {
+      score += Math.round(nameMatch.score * 0.35);
+      reasons.push(`تشابه الاسم (${nameMatch.score}%)`);
+    }
+
+    const clamped = Math.max(0, Math.min(99, score));
+    if (clamped >= 40 && (!best || clamped > best.score)) {
+      best = {
+        rgBranch: rg,
+        score: clamped,
+        basis,
+        reason: reasons.join(' · ') || 'تطابق هيكلي',
+      };
     }
   }
 
