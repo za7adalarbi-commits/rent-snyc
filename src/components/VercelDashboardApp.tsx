@@ -458,23 +458,63 @@ export function VercelDashboardApp() {
     [persistMappings, showToast]
   );
 
-  // Independent Per-Platform Connection & URL Validation Test (Zero Tokens, Zero Inventory Mutation)
+  // Independent Per-Platform Safe Read-Only Diagnostic Test (Zero Tokens, Zero Inventory Mutation)
   const handleTestConnection = useCallback(
     async (params: {
       service: 'maqam' | 'rentalgate';
       baseUrl: string;
-      endpointPath: string;
-      method?: string;
+      path: string;
+      method: 'GET';
+      queryParams: Record<string, string | number>;
     }): Promise<PlatformTestOutcome> => {
+      const fallbackError = (httpStatus: number, message: string): PlatformTestOutcome => ({
+        ok: false,
+        service: params.service,
+        serviceLabel: params.service === 'maqam' ? 'نظام المقام (Al Maqam)' : 'نظام Rental Gate',
+        baseUrl: params.baseUrl,
+        method: 'GET',
+        path: params.path || '/',
+        queryParams: Object.fromEntries(
+          Object.entries(params.queryParams || {}).map(([k, v]) => [k, String(v)])
+        ),
+        validatedUrl: null,
+        urlValid: false,
+        hostReachable: false,
+        dataReadSucceeded: false,
+        httpStatus,
+        contentType: '',
+        errorCategory: httpStatus === 401 ? 'auth_error' : 'network_error',
+        responseError: message,
+        sanitizedBodySnippet: '',
+        wwwAuthenticateHint: null,
+        authenticationStatus: 'not_tested_url_invalid',
+        authenticationDetail: message,
+        authSchemeUsed: 'none',
+        paginationStatus: {
+          status: 'not_run',
+          format: 'unknown',
+          pagesRead: 0,
+          totalPagesReported: null,
+          recordsFetched: 0,
+          totalElementsReported: null,
+          pageSizeUsed: null,
+          itemsPath: '',
+          sampleFields: [],
+          note: 'لم تبدأ قراءة الصفحات.',
+        },
+        attemptsMade: 0,
+        timeoutMs: 9000,
+        warnings: [],
+        sentHeadersSummary: {},
+        inventoryModified: false,
+        readOnlyEnforced: true,
+        checkedAt: new Date().toISOString(),
+        status: httpStatus,
+        error: message,
+      });
+
       if (!sessionToken) {
-        return {
-          ok: false,
-          service: params.service,
-          method: params.method || 'GET',
-          endpoint: params.endpointPath || '/',
-          status: 401,
-          error: 'يجب تسجيل الدخول أولاً.',
-        };
+        return fallbackError(401, 'يجب تسجيل الدخول أولاً.');
       }
       try {
         const res = await fetch('/api/connection-test', {
@@ -488,14 +528,7 @@ export function VercelDashboardApp() {
         const json = (await res.json()) as PlatformTestOutcome;
         return json;
       } catch {
-        return {
-          ok: false,
-          service: params.service,
-          method: params.method || 'GET',
-          endpoint: params.endpointPath || '/',
-          status: 0,
-          error: 'تعذر التواصل مع خدمة الفحص. لم يتم تعديل أي مخزون.',
-        };
+        return fallbackError(0, 'تعذر التواصل مع خدمة التشخيص. لم يتم تعديل أي مخزون.');
       }
     },
     [sessionToken]

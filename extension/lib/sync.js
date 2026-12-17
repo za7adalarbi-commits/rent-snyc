@@ -34,9 +34,9 @@ export function createDefaultExtensionState() {
       deviceName: '',
     },
     maqamConnection: {
-      baseUrl: 'https://elmakam.net/api/',
-      endpointPath: 'cars/admin-filter/availability-count',
-      authScheme: 'bearer',
+      baseUrl: 'https://elmakam.net/api',
+      endpointPath: '/cars/admin-filter/availability-count',
+      authScheme: 'unverified',
       customHeaderName: 'Authorization',
       token: '',
       status: 'unconfigured',
@@ -44,9 +44,9 @@ export function createDefaultExtensionState() {
       lastError: null,
     },
     rgConnection: {
-      baseUrl: 'https://api.rentalgate.net/api/',
-      endpointPath: '',
-      authScheme: 'bearer',
+      baseUrl: 'https://api.rentalgate.net/api',
+      endpointPath: '/cars/search',
+      authScheme: 'unverified',
       customHeaderName: 'X-API-Key',
       token: '',
       status: 'unconfigured',
@@ -66,8 +66,9 @@ export function createDefaultExtensionState() {
       confirmed: false,
     },
     rgEndpoints: {
-      readInventoryPath: '',
+      readInventoryPath: '/cars/search',
       readMethod: 'GET',
+      readPageSize: 20,
       updateInventoryPath: '',
       updateMethod: 'PUT',
       updateBodyTemplate: '{"branchId":"{{branchId}}","carId":"{{carId}}","quantity":{{quantity}}}',
@@ -90,6 +91,7 @@ export function createDefaultExtensionState() {
     branchMappings: [],
     carMappings: [],
     synonyms: DEFAULT_SYNONYMS,
+    safeDiagnosticMode: true,
     autoSyncEnabled: false,
     syncInProgress: false,
     lastSyncAt: null,
@@ -291,6 +293,22 @@ export async function runFullSyncCycle({ isDryRun = false, singleTargetKey = nul
       }
       state.cloudLink.lastSyncedAt = new Date().toISOString();
       state.cloudLink.status = 'linked';
+    }
+
+    // Safe Diagnostic Mode gate: block any PATCH/PUT write while safeDiagnosticMode is enabled
+    if (!isDryRun && state.safeDiagnosticMode) {
+      state = appendLog(
+        state,
+        'warning',
+        'وضع التشخيص الآمن مفعّل (قراءة فقط): تم منع أي تعديل على المخزون بانتظار نجاح الاختبارات وموافقتك الصريحة.'
+      );
+      state = { ...state, syncInProgress: false };
+      await saveState(state);
+      return {
+        ok: false,
+        error:
+          'وضع التشخيص الآمن مفعّل حالياً (قراءة فقط). أوقف وضع التشخيص بعد نجاح الاختبارات الفعلية وموافقتك الصريحة لتفعيل المزامنة.',
+      };
     }
 
     // Safety gate: block batch updates before single-car verification succeeds

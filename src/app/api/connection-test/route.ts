@@ -4,15 +4,19 @@ import {
   authenticateBearerRequest,
 } from '@/lib/serverStore';
 import {
-  buildValidatedApiUrl,
-  classifyHttpStatusError,
-  sanitizeDiagnosticText,
-} from '@/core/urlBuilder';
+  resolveServerOnlyAuthFromEnv,
+  runSafeSourceDiagnostic,
+} from '@/core/diagnosticProbe';
 
 /**
- * Independent Per-Platform URL Validation & Non-Credentialed HTTPS Reachability Test.
- * Strictly rejects any Tokens or Cookies (tokens stay strictly inside Chrome Extension).
- * Never alters any inventory data.
+ * Independent Per-Platform Safe Read-Only Diagnostic Endpoint.
+ *
+ * Security & Safety Guarantees:
+ * - Strictly Read-Only (GET only; rejects PATCH, PUT, POST, DELETE)
+ * - Rejects any Tokens or Cookies sent from browser request bodies
+ * - Checks optional SERVER-ONLY credentials from process.env without ever exposing secrets to client or logs
+ * - Never assumes Bearer Token unless explicitly confirmed via *_AUTH_SCHEME
+ * - Never modifies any inventory data (inventoryModified: false)
  */
 export async function POST(req: Request) {
   const auth = await authenticateBearerRequest(req.headers.get('authorization'));
@@ -24,8 +28,11 @@ export async function POST(req: Request) {
     service?: 'maqam' | 'rentalgate';
     baseUrl?: string;
     endpointPath?: string;
+    path?: string;
     method?: string;
+    queryParams?: Record<string, string | number | null | undefined>;
   };
+
   try {
     body = await req.json();
     assertNoExternalApiTokens(body);
@@ -42,121 +49,45 @@ export async function POST(req: Request) {
     );
   }
 
-  const method = (body.method || 'GET').toUpperCase();
-  const built = buildValidatedApiUrl({
+  const requestedMethod = String(body.method || 'GET').trim().toUpperCase();
+  const pathInput = body.path !== undefined ? body.path : body.endpointPath;
+
+  const defaultQuery: Record<string, string | number> =
+    service === 'maqam' ? { page: 0, size: 50 } : { page: 0, size: 20 };
+
+  const queryParams =
+    body.queryParams && Object.keys(body.queryParams).length > 0
+      ? body.queryParams
+      : defaultQuery;
+
+  // Resolve server-only credentials from process.env (NEVER from browser, NEVER echoed back)
+  const serverAuth = resolveServerOnlyAuthFromEnv(service);
+
+  const report = await runSafeSourceDiagnostic({
     service,
-    baseUrl: body.baseUrl,
-    endpointPath: body.endpointPath,
-    queryParams: service === 'maqam' ? { page: 0, size: 50 } : undefined,
+    baseUrl: body.baseUrl || '',
+    method: requestedMethod,
+    path: pathInput || '',
+    queryParams,
+    serverAuth,
+    timeoutMs: 9000,
+    maxRetries: 2,
+    maxDiagnosticPages: 25,
   });
 
-  if (!built.ok) {
-    return NextResponse.json(
-      {
-        ok: false,
-        stage: 'url_validation',
-        service,
-        method,
-        endpoint: built.endpoint || '/',
-        status: 400,
-        code: built.code,
-        inventoryModified: false,
-        error: `[${service === 'maqam' ? 'نظام المقام' : 'Rental Gate'} · ${method} ${built.endpoint || '/'}] ${built.error}`,
-      },
-      { status: 200 }
-    );
-  }
-
-  // Perform a safe, read-only, token-free HTTPS probe to verify DNS/TLS and detect 400/404/429/500 path errors
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6500);
-  try {
-    const res = await fetch(built.url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-      redirect: 'manual',
-    });
-    clearTimeout(timer);
-
-    const parsed = new URL(built.url);
-    const endpointOnly = parsed.pathname;
-
-    if (res.status >= 200 && res.status < 300) {
-      return NextResponse.json({
-        ok: true,
-        stage: 'https_probe',
-        service,
-        method: 'GET',
-        endpoint: endpointOnly,
-        validatedUrl: built.url,
-        warnings: built.warnings,
-        status: res.status,
-        inventoryModified: false,
-        message: `[${service === 'maqam' ? 'نظام المقام' : 'Rental Gate'} · GET ${endpointOnly}] الرابط والمسار صحيحان والخادم استجاب بنجاح (HTTP ${res.status}).`,
-      });
-    }
-
-    // 401 or 403 on a token-free probe means the HTTPS host & path exist and properly enforce authentication
-    if (res.status === 401 || res.status === 403) {
-      const diag = classifyHttpStatusError({
-        service,
-        method: 'GET',
-        endpoint: endpointOnly,
-        status: res.status,
-      });
-      return NextResponse.json({
-        ok: true,
-        requiresChromeToken: true,
-        stage: 'https_probe',
-        service,
-        method: 'GET',
-        endpoint: endpointOnly,
-        validatedUrl: built.url,
-        warnings: built.warnings,
-        status: res.status,
-        inventoryModified: false,
-        message: `[${service === 'maqam' ? 'نظام المقام' : 'Rental Gate'} · GET ${endpointOnly}] تم التحقق من صحة الرابط والمسار (الخادم نشط وطلب المصادقة HTTP ${res.status} كما هو متوقع لأن التوكن محفوظ محلياً في إضافة Chrome فقط).`,
-        diagnostic: diag.message,
-      });
-    }
-
-    // 400, 404, 429, 500+ indicate an actual path/server/rate-limit issue
-    const diag = classifyHttpStatusError({
-      service,
-      method: 'GET',
-      endpoint: endpointOnly,
-      status: res.status,
-    });
-    return NextResponse.json({
-      ok: false,
-      stage: 'https_probe',
-      service,
-      method: 'GET',
-      endpoint: endpointOnly,
-      validatedUrl: built.url,
-      warnings: built.warnings,
-      status: res.status,
-      inventoryModified: false,
-      error: diag.message,
-    });
-  } catch (err: unknown) {
-    clearTimeout(timer);
-    const parsed = new URL(built.url);
-    const safeMsg = sanitizeDiagnosticText(
-      err instanceof Error ? err.message : 'تعذر الوصول إلى الخادم حالياً'
-    );
-    return NextResponse.json({
-      ok: false,
-      stage: 'network',
-      service,
-      method: 'GET',
-      endpoint: parsed.pathname,
-      validatedUrl: built.url,
-      warnings: built.warnings,
-      status: 0,
-      inventoryModified: false,
-      error: `[${service === 'maqam' ? 'نظام المقام' : 'Rental Gate'} · GET ${parsed.pathname}] تعذر الوصول إلى الخادم عبر الشبكة (${safeMsg}) — تم التحقق من سلامة صيغة الرابط ولم يتم تعديل أي مخزون.`,
-    });
-  }
+  // Preserve backward-compatible fields alongside the full structured Safe Diagnostic Report
+  return NextResponse.json({
+    ...report,
+    stage: !report.urlValid
+      ? 'url_validation'
+      : !report.hostReachable
+        ? 'network'
+        : 'https_probe',
+    endpoint: report.path || '/',
+    status: report.httpStatus,
+    error: report.responseError,
+    message: report.ok
+      ? `[${report.serviceLabel} · GET ${report.path}] نجح الاتصال الفعلي وقراءة ${report.paginationStatus.recordsFetched} سجل عبر ${report.paginationStatus.pagesRead} صفحة بدون تعديل أي مخزون.`
+      : undefined,
+  });
 }

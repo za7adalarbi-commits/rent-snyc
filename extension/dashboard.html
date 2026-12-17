@@ -72,32 +72,35 @@
           <div class="two-col">
             <div class="card">
               <h2>حساب نظام المقام (المصدر)</h2>
-              <div class="muted" style="font-size:12px;margin-bottom:8px;">لوحة الإدارة: <span class="mono" dir="ltr">https://admin.almaqamrc.com.sa/cars</span></div>
+              <div class="muted" style="font-size:12px;margin-bottom:8px;">لوحة الإدارة: <span class="mono" dir="ltr">https://admin.almaqamrc.com.sa/cars</span> · Method: <strong class="mono">GET</strong></div>
               <label class="field">
-                <span>رابط API الأساسي (المقام فقط)</span>
-                <input id="maqamBaseUrl" type="url" dir="ltr" value="https://elmakam.net/api/" />
+                <span>رابط API الأساسي (Base URL — المقام فقط)</span>
+                <input id="maqamBaseUrl" type="url" dir="ltr" value="https://elmakam.net/api" />
               </label>
               <label class="field">
-                <span>مسار قراءة المخزون المتاح</span>
-                <input id="maqamEndpoint" type="text" dir="ltr" value="cars/admin-filter/availability-count" />
+                <span>مسار قراءة المخزون المتاح (Path فقط — بدون GET أو مسافات)</span>
+                <input id="maqamEndpoint" type="text" dir="ltr" value="/cars/admin-filter/availability-count" />
               </label>
               <div id="maqamUrlPreview" class="conn-meta mono" dir="ltr"></div>
               <label class="field">
-                <span>طريقة المصادقة</span>
+                <span>آلية المصادقة الفعلية (من Network — لا نفترض Bearer)</span>
                 <select id="maqamAuthScheme">
+                  <option value="unverified">— اختر آلية المصادقة المؤكَّدة من Network —</option>
                   <option value="bearer">Authorization: Bearer &lt;token&gt;</option>
                   <option value="token">Authorization: Token &lt;token&gt;</option>
+                  <option value="raw-authorization">Authorization: &lt;raw-token&gt;</option>
                   <option value="x-api-key">X-API-Key: &lt;token&gt;</option>
+                  <option value="cookie-session">جلسة المتصفح النشطة (Session Cookie)</option>
                   <option value="custom">ترويسة مخصصة (Custom Header)</option>
                 </select>
               </label>
               <label class="field">
                 <span>توكن حساب المقام <small id="maqamMasked" class="mono"></small></span>
-                <input id="maqamToken" type="password" dir="ltr" placeholder="أدخل التوكن الجديد لحفظه أو استبداله" autocomplete="off" />
+                <input id="maqamToken" type="password" dir="ltr" placeholder="أدخل التوكن الجديد لحفظه محلياً فقط" autocomplete="off" />
               </label>
               <div class="btn-row">
                 <button type="button" id="btnSaveMaqam" class="btn btn-primary">حفظ الإعدادات والتوكن</button>
-                <button type="button" id="btnTestMaqam" class="btn btn-dark">اختبار اتصال المقام وفحص الحقول</button>
+                <button type="button" id="btnTestMaqam" class="btn btn-dark">تشخيص اتصال المقام (GET فقط)</button>
                 <button type="button" id="btnDeleteMaqam" class="btn btn-danger">حذف التوكن</button>
               </div>
               <div id="maqamConnMeta" class="conn-meta"></div>
@@ -106,18 +109,18 @@
 
             <div class="card">
               <h2>حساب Rental Gate (النظام المستهدف — منفصل)</h2>
-              <div class="muted" style="font-size:12px;margin-bottom:8px;">بوابة المزوّد: <span class="mono" dir="ltr">https://vendor.rentalgate.net/</span></div>
+              <div class="muted" style="font-size:12px;margin-bottom:8px;">بوابة المزوّد: <span class="mono" dir="ltr">https://vendor.rentalgate.net/</span> · Read Method: <strong class="mono">GET</strong></div>
               <label class="field">
-                <span>رابط API الأساسي (Rental Gate فقط)</span>
-                <input id="rgBaseUrl" type="url" dir="ltr" value="https://api.rentalgate.net/api/" />
+                <span>رابط API الأساسي (Base URL — Rental Gate فقط)</span>
+                <input id="rgBaseUrl" type="url" dir="ltr" value="https://api.rentalgate.net/api" />
               </label>
               <label class="field">
-                <span>مسار قراءة المخزون (من طلبات Network الفعلية أو التوثيق الرسمي)</span>
-                <input id="rgReadPath" type="text" dir="ltr" placeholder="أدخله من Network / التوثيق بدون تكرار /api" />
+                <span>مسار قراءة المخزون (Path فقط بدون GET — مثال: /cars/search)</span>
+                <input id="rgReadPath" type="text" dir="ltr" value="/cars/search" placeholder="/cars/search" />
               </label>
               <label class="field">
-                <span>مسار تعديل المخزون (مطلوب قبل التحديث الفعلي)</span>
-                <input id="rgUpdatePath" type="text" dir="ltr" placeholder="أدخله من Network / التوثيق (مثال: cars/{{carId}})" />
+                <span>مسار تعديل المخزون (موقوف أثناء التشخيص)</span>
+                <input id="rgUpdatePath" type="text" dir="ltr" placeholder="أدخله من Network / التوثيق (مثال: /cars/{{carId}})" />
               </label>
               <div id="rgUrlPreview" class="conn-meta mono" dir="ltr"></div>
               <label class="field">
@@ -129,17 +132,20 @@
                 </select>
               </label>
               <label class="field">
-                <span>طريقة المصادقة</span>
+                <span>آلية المصادقة الفعلية (من Network — لا نفترض Bearer)</span>
                 <select id="rgAuthScheme">
+                  <option value="unverified">— اختر آلية المصادقة المؤكَّدة من Network —</option>
                   <option value="bearer">Authorization: Bearer &lt;token&gt;</option>
                   <option value="token">Authorization: Token &lt;token&gt;</option>
+                  <option value="raw-authorization">Authorization: &lt;raw-token&gt;</option>
                   <option value="x-api-key">X-API-Key: &lt;token&gt;</option>
+                  <option value="cookie-session">جلسة المتصفح النشطة (Session Cookie)</option>
                   <option value="custom">ترويسة مخصصة (Custom Header)</option>
                 </select>
               </label>
               <label class="field">
                 <span>توكن حساب Rental Gate <small id="rgMasked" class="mono"></small></span>
-                <input id="rgToken" type="password" dir="ltr" placeholder="أدخل التوكن الجديد لحفظه أو استبداله" autocomplete="off" />
+                <input id="rgToken" type="password" dir="ltr" placeholder="أدخل التوكن الجديد لحفظه محلياً فقط" autocomplete="off" />
               </label>
               <label class="field">
                 <span>قالب جسم طلب التحديث (JSON)</span>
@@ -151,7 +157,7 @@
               </label>
               <div class="btn-row">
                 <button type="button" id="btnSaveRg" class="btn btn-primary">حفظ الإعدادات والتوكن</button>
-                <button type="button" id="btnTestRg" class="btn btn-dark">اختبار اتصال Rental Gate</button>
+                <button type="button" id="btnTestRg" class="btn btn-dark">تشخيص اتصال Rental Gate (GET فقط)</button>
                 <button type="button" id="btnDeleteRg" class="btn btn-danger">حذف التوكن</button>
               </div>
               <div id="rgConnMeta" class="conn-meta"></div>

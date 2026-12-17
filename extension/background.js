@@ -37,7 +37,7 @@ chrome.runtime.onStartup.addListener(async () => {
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== ALARM_NAME) return;
   const state = await loadState();
-  if (!state.autoSyncEnabled) return;
+  if (!state.autoSyncEnabled || state.safeDiagnosticMode) return;
   await runFullSyncCycle({ isDryRun: false });
   const updatedAlarm = await chrome.alarms.get(ALARM_NAME);
   const freshState = await loadState();
@@ -48,9 +48,16 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     if (msg?.type === 'START_AUTO_SYNC') {
+      let state = await loadState();
+      if (state.safeDiagnosticMode) {
+        sendResponse({
+          ok: false,
+          error: 'المزامنة التلقائية موقوفة أثناء وضع التشخيص الآمن حتى تنجح اختبارات القراءة الفعلية وبموافقتك الصريحة.',
+        });
+        return;
+      }
       await chrome.alarms.create(ALARM_NAME, { periodInMinutes: INTERVAL_MINUTES });
       const alarm = await chrome.alarms.get(ALARM_NAME);
-      let state = await loadState();
       state.autoSyncEnabled = true;
       state.nextSyncAt = alarm ? new Date(alarm.scheduledTime).toISOString() : new Date(Date.now() + INTERVAL_MINUTES * 60000).toISOString();
       state = appendLog(state, 'success', 'تم تشغيل المزامنة التلقائية كل 15 دقيقة.');

@@ -103,11 +103,12 @@ function renderAll() {
   const maqamPreview = buildValidatedApiUrl({
     service: 'maqam',
     baseUrl: s.maqamConnection.baseUrl,
+    method: 'GET',
     endpointPath: s.maqamConnection.endpointPath,
     queryParams: { page: 0, size: 50 },
   });
   document.getElementById('maqamUrlPreview').textContent = maqamPreview.ok
-    ? `URL: ${maqamPreview.url}`
+    ? `GET ${maqamPreview.url}`
     : `تنبيه مسار: ${maqamPreview.error}`;
 
   document.getElementById('rgBaseUrl').value = s.rgConnection.baseUrl;
@@ -123,13 +124,15 @@ function renderAll() {
     ? buildValidatedApiUrl({
         service: 'rentalgate',
         baseUrl: s.rgConnection.baseUrl,
+        method: 'GET',
         endpointPath: s.rgEndpoints.readInventoryPath,
+        queryParams: { page: 0, size: Number(s.rgEndpoints.readPageSize) || 20 },
       })
     : null;
   document.getElementById('rgUrlPreview').textContent = !rgPreview
-    ? 'أدخل مسار قراءة المخزون الفعلي من Network أو التوثيق للتحقق من الرابط.'
+    ? 'أدخل مسار قراءة المخزون الفعلي (مثل /cars/search) للتحقق من الرابط.'
     : rgPreview.ok
-      ? `URL: ${rgPreview.url}`
+      ? `GET ${rgPreview.url}`
       : `تنبيه مسار: ${rgPreview.error}`;
 
   renderBranches();
@@ -390,7 +393,13 @@ function renderReports() {
 // Button bindings
 document.getElementById('topStartAuto').addEventListener('click', async () => {
   const res = await chrome.runtime.sendMessage({ type: 'START_AUTO_SYNC' });
-  if (res?.ok) { currentState = res.state; showAlert('تم تشغيل المزامنة التلقائية كل 15 دقيقة.'); renderAll(); }
+  if (res?.ok) {
+    currentState = res.state;
+    showAlert('تم تشغيل المزامنة التلقائية كل 15 دقيقة.');
+    renderAll();
+  } else {
+    showAlert(res?.error || 'المزامنة التلقائية موقوفة أثناء وضع التشخيص الآمن.', true);
+  }
 });
 
 document.getElementById('topStopAuto').addEventListener('click', async () => {
@@ -470,9 +479,9 @@ document.getElementById('btnTestMaqam').addEventListener('click', async () => {
     const schema = res.schema;
     const box = document.getElementById('maqamSchemaBox');
     box.classList.remove('hidden');
-    box.textContent = `تم الاتصال عبر ${res.validatedUrl} · مسار البيانات: ${schema?.itemsPath || 'غير محدد'} · العناصر: ${schema?.count ?? 0} · الحقول: ${(schema?.sampleKeys || []).join(', ')}`;
-    currentState = appendLog(currentState, 'success', `نجح اختبار الاتصال المستقل بالمقام (GET ${res.endpoint}).`);
-    showAlert('تم الاتصال بنظام المقام بنجاح وفحص الحقول الفعلية.');
+    box.textContent = `تم الاتصال عبر ${res.validatedUrl} · الصفحات المقروءة: ${res.pagesRead} · إجمالي السجلات: ${res.recordsFetched} · مسار البيانات: ${schema?.itemsPath || 'غير محدد'} · الحقول: ${(schema?.sampleKeys || []).join(', ')}`;
+    currentState = appendLog(currentState, 'success', `نجح التشخيص الآمن للمقام (GET ${res.endpoint} · ${res.recordsFetched} سجل عبر ${res.pagesRead} صفحة بدون تعديل).`);
+    showAlert(`تم الاتصال بالمقام بنجاح: ${res.recordsFetched} سجل عبر ${res.pagesRead} صفحة (قراءة فقط).`);
   } else {
     conn.status = res.authExpired ? 'expired' : 'error';
     conn.lastError = res.error;
@@ -494,11 +503,17 @@ document.getElementById('btnDeleteMaqam').addEventListener('click', async () => 
 document.getElementById('btnSaveRg').addEventListener('click', async () => {
   const newToken = document.getElementById('rgToken').value.trim();
   const baseUrl = document.getElementById('rgBaseUrl').value.trim();
-  const readPath = document.getElementById('rgReadPath').value.trim();
-  const updatePath = document.getElementById('rgUpdatePath').value.trim();
+  const readPath = document.getElementById('rgReadPath').value;
+  const updatePath = document.getElementById('rgUpdatePath').value;
 
   if (readPath) {
-    const readCheck = buildValidatedApiUrl({ service: 'rentalgate', baseUrl, endpointPath: readPath });
+    const readCheck = buildValidatedApiUrl({
+      service: 'rentalgate',
+      baseUrl,
+      method: 'GET',
+      endpointPath: readPath,
+      queryParams: { page: 0, size: 20 },
+    });
     if (!readCheck.ok) {
       return showAlert(`خطأ في مسار قراءة Rental Gate: ${readCheck.error}`, true);
     }
@@ -507,6 +522,7 @@ document.getElementById('btnSaveRg').addEventListener('click', async () => {
     const updCheck = buildValidatedApiUrl({
       service: 'rentalgate',
       baseUrl,
+      method: document.getElementById('rgUpdateMethod').value,
       endpointPath: updatePath,
       pathParams: { branchId: 'sample-branch', carId: 'sample-car' },
     });
@@ -537,8 +553,8 @@ document.getElementById('btnTestRg').addEventListener('click', async () => {
     conn.status = 'connected';
     conn.lastSuccessAt = new Date().toISOString();
     conn.lastError = null;
-    currentState = appendLog(currentState, 'success', `نجح اختبار الاتصال المستقل بـ Rental Gate (${res.method} ${res.endpoint}).`);
-    showAlert(`تم الاتصال بنظام Rental Gate بنجاح (${res.validatedUrl}).`);
+    currentState = appendLog(currentState, 'success', `نجح التشخيص الآمن لـ Rental Gate (GET ${res.endpoint} · ${res.recordsFetched} سجل عبر ${res.pagesRead} صفحة بدون تعديل).`);
+    showAlert(`تم الاتصال بـ Rental Gate بنجاح: ${res.recordsFetched} سجل عبر ${res.pagesRead} صفحة (قراءة فقط).`);
   } else {
     conn.status = res.authExpired ? 'expired' : 'error';
     conn.lastError = res.error;

@@ -4,6 +4,7 @@ import {
   buildValidatedApiUrl,
   classifyHttpStatusError,
   sanitizeDiagnosticText,
+  splitAccidentalMethodAndPath,
 } from './urlBuilder';
 import {
   buildValidatedApiUrl as extBuildValidatedApiUrl,
@@ -102,8 +103,68 @@ test('Rejects undefined, null, empty paths, literal "undefined" segments, and un
   }
 });
 
-test('Classifies HTTP 400, 401, 403, 404, 429, and 500 with service/method/endpoint and NEVER leaks Tokens or Cookies', () => {
-  const statuses = [400, 401, 403, 404, 429, 500];
+test('Strictly rejects HTTP methods (GET/POST/PATCH) and leading/trailing spaces inside Path', () => {
+  const withGet = buildValidatedApiUrl({
+    service: 'rentalgate',
+    baseUrl: 'https://api.rentalgate.net/api',
+    method: 'GET',
+    endpointPath: 'GET /cars/search?page=0&size=20',
+  });
+  assert.equal(withGet.ok, false);
+  if (!withGet.ok) assert.equal(withGet.code, 'HTTP_METHOD_IN_PATH');
+
+  const withPost = buildValidatedApiUrl({
+    service: 'rentalgate',
+    baseUrl: 'https://api.rentalgate.net/api',
+    method: 'GET',
+    endpointPath: 'POST /cars/search',
+  });
+  assert.equal(withPost.ok, false);
+  if (!withPost.ok) assert.equal(withPost.code, 'HTTP_METHOD_IN_PATH');
+
+  const withPatch = buildValidatedApiUrl({
+    service: 'rentalgate',
+    baseUrl: 'https://api.rentalgate.net/api',
+    method: 'PATCH',
+    endpointPath: 'PATCH /cars/10',
+  });
+  assert.equal(withPatch.ok, false);
+  if (!withPatch.ok) assert.equal(withPatch.code, 'HTTP_METHOD_IN_PATH');
+
+  const withSpaces = buildValidatedApiUrl({
+    service: 'rentalgate',
+    baseUrl: 'https://api.rentalgate.net/api',
+    method: 'GET',
+    endpointPath: ' /cars/search ',
+  });
+  assert.equal(withSpaces.ok, false);
+  if (!withSpaces.ok) assert.equal(withSpaces.code, 'INVALID_PATH_WHITESPACE');
+
+  // Helper cleans accidental paste cleanly
+  const split = splitAccidentalMethodAndPath('  GET /cars/search?page=0&size=20  ');
+  assert.equal(split.detectedMethod, 'GET');
+  assert.equal(split.cleanPath, '/cars/search');
+  assert.deepEqual(split.queryParams, { page: '0', size: '20' });
+  assert.equal(split.hadLeadingOrTrailingSpaces, true);
+
+  // Clean separated build produces exact Rental Gate URL
+  const validRg = buildValidatedApiUrl({
+    service: 'rentalgate',
+    baseUrl: 'https://api.rentalgate.net/api',
+    method: 'GET',
+    endpointPath: '/cars/search',
+    queryParams: { page: 0, size: 20 },
+  });
+  assert.equal(validRg.ok, true);
+  if (validRg.ok) {
+    assert.equal(validRg.url, 'https://api.rentalgate.net/api/cars/search?page=0&size=20');
+    assert.equal(validRg.baseUrl, 'https://api.rentalgate.net/api');
+    assert.equal(validRg.pathname, '/api/cars/search');
+  }
+});
+
+test('Classifies HTTP 400, 401, 403, 404, 429, 500, 502, 503, 504 with service/method/endpoint and NEVER leaks Tokens or Cookies', () => {
+  const statuses = [400, 401, 403, 404, 429, 500, 502, 503, 504];
   const secretToken = 'eyJhbGciOiJIUzI1NiJ9.supersecretvalue12345';
   const secretCookie = 'Cookie: session_id=abc123xyz987654';
 
@@ -124,8 +185,24 @@ test('Classifies HTTP 400, 401, 403, 404, 429, and 500 with service/method/endpo
     assert.ok(!diag.message.includes('should_be_hidden'));
     assert.ok(!diag.message.includes('abc123xyz987654'));
     if (status === 401 || status === 403) assert.equal(diag.authExpired, true);
-    if (status === 429 || status === 500) assert.equal(diag.retryable, true);
+    if (status === 429 || status === 502 || status === 503 || status === 504) {
+      assert.equal(diag.retryable, true);
+    }
+    if (status === 500) {
+      assert.equal(diag.retryable, false);
+    }
   }
+
+  const maqam500Auth = classifyHttpStatusError({
+    service: 'maqam',
+    method: 'GET',
+    endpoint: '/api/cars/admin-filter/availability-count',
+    status: 500,
+    serverDetail: 'message: Access Denied | status: 500',
+  });
+  assert.equal(maqam500Auth.category, 'auth_error');
+  assert.equal(maqam500Auth.authExpired, true);
+  assert.equal(maqam500Auth.retryable, false);
 
   const clean = sanitizeDiagnosticText('Set-Cookie: sid=99999999; X-API-Key: kkkkkkkk12345');
   assert.ok(!clean.includes('99999999'));
@@ -135,12 +212,22 @@ test('Classifies HTTP 400, 401, 403, 404, 429, and 500 with service/method/endpo
 test('Chrome Extension urlBuilder.js matches core TypeScript behavior identically', () => {
   const res = extBuildValidatedApiUrl({
     service: 'maqam',
-    baseUrl: 'https://elmakam.net/api/',
+    baseUrl: 'https://elmakam.net/api',
+    method: 'GET',
     endpointPath: '/api/cars/admin-filter/availability-count',
     queryParams: { page: 0, size: 50 },
   });
   assert.equal(res.ok, true);
   assert.equal(res.url, 'https://elmakam.net/api/cars/admin-filter/availability-count?page=0&size=50');
+
+  const rgBad = extBuildValidatedApiUrl({
+    service: 'rentalgate',
+    baseUrl: 'https://api.rentalgate.net/api',
+    method: 'GET',
+    endpointPath: 'GET /cars/search?page=0&size=20',
+  });
+  assert.equal(rgBad.ok, false);
+  assert.equal(rgBad.code, 'HTTP_METHOD_IN_PATH');
 
   const err404 = extClassifyHttpStatusError({
     service: 'rentalgate',

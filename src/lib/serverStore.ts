@@ -38,7 +38,8 @@ function resolveDefaultBaseUrl(envVal: string | undefined, fallback: string): st
   try {
     const parsed = new URL(clean);
     if (parsed.protocol === 'https:') {
-      return parsed.pathname.endsWith('/') ? parsed.toString() : `${parsed.toString()}/`;
+      const cleanPath = parsed.pathname.replace(/\/+$/, '');
+      return cleanPath ? `${parsed.origin}${cleanPath}` : parsed.origin;
     }
   } catch {
     // Fall back safely
@@ -269,9 +270,9 @@ function createDefaultWorkspace(displayName: string): LocalUserWorkspace {
       displayName,
       autoSyncIntervalMinutes: 15,
       maqamBaseUrl: DEFAULT_MAQAM_BASE_URL,
-      maqamEndpointPath: 'cars/admin-filter/availability-count',
+      maqamEndpointPath: '/cars/admin-filter/availability-count',
       rgBaseUrl: DEFAULT_RG_BASE_URL,
-      rgReadPath: '',
+      rgReadPath: '/cars/search',
       rgUpdatePath: '',
       rgUpdateMethod: 'PUT',
       rgDocsConfirmed: false,
@@ -545,10 +546,10 @@ export async function getWorkspaceForUser(
     const settings: CloudUserSettings = {
       displayName: s?.display_name || user.displayName,
       autoSyncIntervalMinutes: s?.auto_sync_interval_minutes ?? 15,
-      maqamBaseUrl: s?.maqam_base_url || 'https://elmakam.net/api/',
-      maqamEndpointPath: s?.maqam_endpoint_path || 'cars/admin-filter/availability-count',
-      rgBaseUrl: s?.rg_base_url || 'https://api.rentalgate.net/api/',
-      rgReadPath: s?.rg_read_path || '',
+      maqamBaseUrl: s?.maqam_base_url || 'https://elmakam.net/api',
+      maqamEndpointPath: s?.maqam_endpoint_path || '/cars/admin-filter/availability-count',
+      rgBaseUrl: s?.rg_base_url || 'https://api.rentalgate.net/api',
+      rgReadPath: s?.rg_read_path || '/cars/search',
       rgUpdatePath: s?.rg_update_path || '',
       rgUpdateMethod: (s?.rg_update_method as 'PUT' | 'PATCH' | 'POST') || 'PUT',
       rgDocsConfirmed: Boolean(s?.rg_docs_confirmed),
@@ -802,10 +803,11 @@ export async function updateMappingsAndSettings(
     const s = payload.settings;
     if (s.maqamBaseUrl !== undefined || s.maqamEndpointPath !== undefined) {
       const mBase = s.maqamBaseUrl ?? DEFAULT_MAQAM_BASE_URL;
-      const mPath = s.maqamEndpointPath ?? 'cars/admin-filter/availability-count';
+      const mPath = s.maqamEndpointPath ?? '/cars/admin-filter/availability-count';
       const check = buildValidatedApiUrl({
         service: 'maqam',
         baseUrl: mBase,
+        method: 'GET',
         endpointPath: mPath,
         queryParams: { page: 0, size: 50 },
       });
@@ -818,11 +820,11 @@ export async function updateMappingsAndSettings(
     if (s.rgBaseUrl !== undefined || s.rgReadPath !== undefined || s.rgUpdatePath !== undefined) {
       const rBase = s.rgBaseUrl ?? DEFAULT_RG_BASE_URL;
       if (s.rgBaseUrl !== undefined) {
-        // Validate Base URL host & HTTPS even if paths are still empty
         const baseCheck = buildValidatedApiUrl({
           service: 'rentalgate',
           baseUrl: rBase,
-          endpointPath: s.rgReadPath?.trim() ? s.rgReadPath : 'health-check-placeholder',
+          method: 'GET',
+          endpointPath: s.rgReadPath?.trim() ? s.rgReadPath : '/cars/search',
         });
         if (!baseCheck.ok && baseCheck.code !== 'MISSING_ENDPOINT') {
           throw new Error(`إعدادات Rental Gate غير صالحة: ${baseCheck.error}`);
@@ -835,7 +837,9 @@ export async function updateMappingsAndSettings(
         const readCheck = buildValidatedApiUrl({
           service: 'rentalgate',
           baseUrl: rBase,
+          method: 'GET',
           endpointPath: s.rgReadPath,
+          queryParams: { page: 0, size: 20 },
         });
         if (!readCheck.ok) {
           throw new Error(`مسار قراءة Rental Gate غير صالح: ${readCheck.error}`);
@@ -845,6 +849,7 @@ export async function updateMappingsAndSettings(
         const updCheck = buildValidatedApiUrl({
           service: 'rentalgate',
           baseUrl: rBase,
+          method: s.rgUpdateMethod || 'PUT',
           endpointPath: s.rgUpdatePath,
           pathParams: { branchId: 'sample-branch', carId: 'sample-car' },
         });
